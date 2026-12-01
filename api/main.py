@@ -1,5 +1,6 @@
 """FastAPI Application exposing Cloud Resource Archaeologist REST endpoints."""
 
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -13,12 +14,14 @@ from engine.models import (
     Resource,
     Timeline,
     Owner,
+    RiskLevel,
     RiskVerdict,
     ReadinessReport,
     QuarantineRecord,
     QuarantineStatus,
     ResourceState,
 )
+from engine.quarantine_executor import QuarantineExecutor, QuarantineError
 from engine.linker import Linker
 from engine.timeline_builder import TimelineBuilder
 from engine.owner_resolver import OwnerResolver
@@ -51,8 +54,97 @@ class OwnerConfirmRequest(BaseModel):
 
 class QuarantineRequest(BaseModel):
     """Request to initiate safe reversible decommissioning."""
-    approved_by: str = Field(..., description="Name or email of the approving engineer")
+    approved_by: str = Field(..., min_length=3, description="Name or email of the approving engineer")
     watch_period_days: int = Field(14, ge=1, le=90, description="Duration of observation window")
+    acknowledge_high_risk: bool = Field(
+        False,
+        description="Must be true to quarantine a HIGH_RISK resource. Never allows a BLOCKED resource.",
+    )
+
+
+# Tags that mark a resource as protected. Quarantine is refused unless the tag is removed by a human.
+PROTECTED_TAG = "archaeologist-protected"
+
+
+def _is_live_mode() -> bool:
+    """True when the engine reads a real AWS account (APP_ENV=production)."""
+    return os.getenv("APP_ENV", "development").lower() == "production"
+
+
+def check_quarantine_gate(
+    resource_id: str, payload: "QuarantineRequest", db: Session
+):
+    """Enforce approval rules on the server. Raises HTTPException(4xx) if quarantine is not allowed.
+
+    The verdict is recomputed here from live evidence. Nothing the caller sends can override it.
+    Returns (linked_resource, verdict) so the caller does not need to scan AWS a second time.
+    """
+    linked = linker.get_linked_resource_by_id(resource_id)
+    if not linked:
+        raise HTTPException(status_code=404, detail=f"Resource '{resource_id}' not found")
+
+    verdict = risk_engine.evaluate_risk(linked)
+
+    if verdict.verdict_blocked or verdict.risk_level == RiskLevel.BLOCKED:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Quarantine refused: verdict is BLOCKED ({verdict.block_reason}).",
+        )
+
+    if verdict.risk_level == RiskLevel.HIGH_RISK and not payload.acknowledge_high_risk:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Quarantine refused: verdict is HIGH_RISK. Active dependencies or production use were found. "
+                "Resend with acknowledge_high_risk=true only after the owner has signed off."
+            ),
+        )
+
+    if PROTECTED_TAG in linked.resource.tags:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Quarantine refused: resource carries the '{PROTECTED_TAG}' tag.",
+        )
+
+    already_active = (
+        db.query(DBQuarantine)
+        .filter(DBQuarantine.resource_id == resource_id, DBQuarantine.status.in_(["watching", "quarantined"]))
+        .first()
+    )
+    if already_active:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Quarantine refused: {resource_id} is already in quarantine ({already_active.id}).",
+        )
+
+    return linked, verdict
+
+
+def _ensure_db_resource(linked, db: Session) -> DBResource:
+    """Return the DB row for a resource, creating it from engine data if it is not stored yet.
+
+    The database is seeded with sample data only, so resources discovered live may not have a row.
+    """
+    db_res = db.query(DBResource).filter(DBResource.id == linked.resource.id).first()
+    if db_res:
+        return db_res
+    r = linked.resource
+    db_res = DBResource(
+        id=r.id,
+        name=r.name,
+        resource_type=r.resource_type.value,
+        region=r.region,
+        created_at=r.created_at,
+        state=r.state.value,
+        cost_per_month=r.cost_per_month,
+    )
+    db_res.tags = r.tags
+    db_res.details = r.details
+    db_res.attached_to = r.attached_to
+    db_res.dependencies = r.dependencies
+    db.add(db_res)
+    db.flush()
+    return db_res
 
 
 class RollbackRequest(BaseModel):
@@ -247,24 +339,48 @@ def start_quarantine(
     payload: QuarantineRequest,
     db: Session = Depends(get_db)
 ):
-    """Start reversible quarantine: create backup snapshot, isolate resource, and start watch period."""
-    db_res = db.query(DBResource).filter(DBResource.id == resource_id).first()
-    if not db_res:
-        raise HTTPException(status_code=404, detail=f"Resource '{resource_id}' not found")
+    """Start reversible quarantine: create backup snapshot, isolate resource, and start watch period.
 
-    # Generate synthetic backup snapshot
-    snapshot_id = f"snap-auto-{uuid.uuid4().hex[:8]}"
+    The server re-checks the risk verdict itself before doing anything (see check_quarantine_gate).
+    In live mode (APP_ENV=production) the snapshot, isolation and stop are real AWS actions.
+    In any other mode it is a recorded simulation, and the response says so.
+    """
+    linked, verdict = check_quarantine_gate(resource_id, payload, db)
+    db_res = _ensure_db_resource(linked, db)
+
     quarantine_id = f"quar-{uuid.uuid4().hex[:8]}"
     now = datetime.now(timezone.utc)
     watch_until = now + timedelta(days=payload.watch_period_days)
 
-    prev_state = {
-        "state": db_res.state,
-        "tags": db_res.tags,
-        "details": db_res.details
-    }
+    live = _is_live_mode()
+    logs = [
+        f"[{now.isoformat()}] Quarantine initiated by {payload.approved_by}",
+        f"[{now.isoformat()}] Gate passed: verdict {verdict.risk_level.value}"
+        + (" (high risk acknowledged by approver)" if verdict.risk_level == RiskLevel.HIGH_RISK else ""),
+    ]
+    prev_state: Dict[str, Any] = {"state": db_res.state, "tags": db_res.tags, "details": db_res.details}
 
-    # Record quarantine in database
+    if live:
+        executor = QuarantineExecutor(region_name=linked.resource.region)
+        try:
+            aws_state = executor.quarantine(linked.resource, quarantine_id)
+        except QuarantineError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+        prev_state["aws"] = aws_state
+        snapshot_id = ",".join(aws_state["snapshot_ids"])
+        logs.extend(f"[{now.isoformat()}] {a}" for a in aws_state["actions"])
+        mode = "live"
+    else:
+        # Simulation only: nothing in AWS is touched and the snapshot id is not real.
+        snapshot_id = f"simulated-{uuid.uuid4().hex[:8]}"
+        logs.append(f"[{now.isoformat()}] SIMULATION: no AWS changes made (APP_ENV is not 'production')")
+        mode = "simulation"
+
+    logs.append(
+        f"[{now.isoformat()}] Observation watch window active until {watch_until.isoformat()} "
+        f"({payload.watch_period_days} days)"
+    )
+
     quarantine_rec = DBQuarantine(
         id=quarantine_id,
         resource_id=resource_id,
@@ -274,19 +390,12 @@ def start_quarantine(
         snapshot_id=snapshot_id,
         watch_period_days=payload.watch_period_days,
         watch_until=watch_until,
-        problem_detected=False
+        problem_detected=False,
     )
     quarantine_rec.previous_state = prev_state
-    quarantine_rec.logs = [
-        f"[{now.isoformat()}] Quarantine initiated by {payload.approved_by}",
-        f"[{now.isoformat()}] Pre-quarantine snapshot created: {snapshot_id}",
-        f"[{now.isoformat()}] Resource state transitioned to 'quarantined' / stopped",
-        f"[{now.isoformat()}] Observation watch window active until {watch_until.isoformat()} ({payload.watch_period_days} days)"
-    ]
+    quarantine_rec.logs = logs
 
-    # Update resource state
     db_res.state = "quarantined"
-
     db.add(quarantine_rec)
     db.commit()
 
@@ -294,10 +403,15 @@ def start_quarantine(
         "quarantine_id": quarantine_id,
         "resource_id": resource_id,
         "status": "watching",
+        "mode": mode,
         "snapshot_id": snapshot_id,
         "watch_until": watch_until.isoformat(),
         "monthly_savings_pending": db_res.cost_per_month,
-        "message": f"Resource {resource_id} successfully isolated and placed under observation. Fully reversible."
+        "message": (
+            f"Resource {resource_id} isolated in AWS and placed under observation. Fully reversible."
+            if live
+            else f"SIMULATION: {resource_id} recorded as quarantined. No AWS changes were made."
+        ),
     }
 
 
@@ -319,16 +433,31 @@ def rollback_quarantine(
         .first()
     )
 
-    if not active_quarantine:
-        raise HTTPException(status_code=400, detail=f"No active quarantine record found for {resource_id}")
+    if not active_quarantine or active_quarantine.status not in ("watching", "quarantined"):
+        raise HTTPException(status_code=400, detail=f"No active quarantine found for {resource_id}")
 
     now = datetime.now(timezone.utc)
     logs = active_quarantine.logs
     logs.append(f"[{now.isoformat()}] ROLLBACK TRIGGERED: {payload.reason}")
-    logs.append(f"[{now.isoformat()}] Restoring previous state from snapshot {active_quarantine.snapshot_id}")
 
     # Restore previous operational state
     prev = active_quarantine.previous_state
+    aws_state = prev.get("aws")
+    actions_taken: List[str] = []
+    if aws_state:
+        try:
+            actions_taken = QuarantineExecutor(region_name=db_res.region).rollback(resource_id, aws_state)
+        except QuarantineError as e:
+            logs.append(f"[{now.isoformat()}] ROLLBACK FAILED: {e}")
+            active_quarantine.logs = logs
+            db.commit()
+            raise HTTPException(status_code=502, detail=str(e))
+        logs.extend(f"[{now.isoformat()}] {a}" for a in actions_taken)
+        mode = "live"
+    else:
+        actions_taken = ["SIMULATION: no AWS changes to undo"]
+        logs.append(f"[{now.isoformat()}] {actions_taken[0]}")
+        mode = "simulation"
     db_res.state = prev.get("state", "running")
 
     active_quarantine.status = "rolled_back"
@@ -340,10 +469,12 @@ def rollback_quarantine(
 
     return {
         "status": "rolled_back",
+        "mode": mode,
         "resource_id": resource_id,
         "restored_state": db_res.state,
         "rollback_reason": payload.reason,
-        "message": f"Quarantine successfully rolled back for {resource_id}. Resource restored to active operation."
+        "actions_taken": actions_taken,
+        "message": f"Quarantine rolled back for {resource_id}.",
     }
 
 

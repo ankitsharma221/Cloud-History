@@ -107,22 +107,35 @@ def get_deletion_risk_verdict(resource_id: str) -> Dict[str, Any]:
     return verdict.model_dump()
 
 
-def start_safe_quarantine(resource_id: str, approved_by: str, watch_period_days: int = 14) -> Dict[str, Any]:
+def start_safe_quarantine(
+    resource_id: str,
+    approved_by: str,
+    watch_period_days: int = 14,
+    acknowledge_high_risk: bool = False,
+) -> Dict[str, Any]:
     """Initiate reversible decommissioning: creates backup snapshot, isolates resource, and starts observation window.
+
+    This is a HUMAN-ONLY action. It is used by the dashboard and API, and must not be given to an AI agent.
+    The server refuses BLOCKED resources, and HIGH_RISK ones unless acknowledge_high_risk is set.
+    A refusal comes back as {"detail": "..."} rather than raising.
 
     Args:
         resource_id: AWS resource identifier
         approved_by: Engineer email/name approving quarantine
         watch_period_days: Observation duration before final deletion (default: 14 days)
+        acknowledge_high_risk: True only if the owner has explicitly signed off on a HIGH_RISK resource
     """
-    import requests
     from api.main import app
     from fastapi.testclient import TestClient
 
     client = TestClient(app)
     response = client.post(
         f"/resources/{resource_id}/quarantine",
-        json={"approved_by": approved_by, "watch_period_days": watch_period_days}
+        json={
+            "approved_by": approved_by,
+            "watch_period_days": watch_period_days,
+            "acknowledge_high_risk": acknowledge_high_risk,
+        },
     )
     return response.json()
 

@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 import boto3
@@ -32,6 +32,11 @@ EC2_HOURLY_ESTIMATES = {
     "c5.xlarge": 0.1700,
     "c5.2xlarge": 0.3400,
 }
+
+# How far back to read CloudWatch CPU history when judging whether an instance is idle
+CPU_LOOKBACK_DAYS = 14
+
+
 
 
 def estimate_ec2_monthly_cost(instance_type: Optional[str]) -> float:
@@ -71,7 +76,8 @@ class AWSCollector:
                     for inst in res.get("Instances", []):
                         tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
                         name = tags.get("Name", inst["InstanceId"])
-                        cpu_avg = 0.5
+                        # Real CPU history only. No data means "unknown", never "idle".
+                        usage_details = {}
                         try:
                             cw = boto3.client("cloudwatch", region_name=self.region_name)
                             metric_res = cw.get_metric_data(
@@ -84,20 +90,23 @@ class AWSCollector:
                                                 "MetricName": "CPUUtilization",
                                                 "Dimensions": [{"Name": "InstanceId", "Value": inst["InstanceId"]}],
                                             },
-                                            "Period": 300,
+                                            "Period": 3600,
                                             "Stat": "Average",
                                         },
                                         "ReturnData": True,
                                     }
                                 ],
-                                StartTime=datetime.now(timezone.utc) - timedelta(hours=1),
+                                StartTime=datetime.now(timezone.utc) - timedelta(days=CPU_LOOKBACK_DAYS),
                                 EndTime=datetime.now(timezone.utc),
                             )
-                            values = metric_res.get("MetricDataResults", [{}])[0].get("Values", [])
+                            values = metric_res["MetricDataResults"][0].get("Values", [])
                             if values:
-                                cpu_avg = round(float(sum(values) / len(values)), 2)
-                        except Exception:
-                            pass
+                                usage_details = {
+                                    "cpu_utilization_avg_pct": round(float(sum(values) / len(values)), 2),
+                                    "cpu_observed_hours": len(values),
+                                }
+                        except Exception as e:
+                            logger.warning(f"CloudWatch CPU lookup failed for {inst['InstanceId']}: {e}")
 
                         results.append(
                             Resource(
@@ -112,7 +121,7 @@ class AWSCollector:
                                 details={
                                     "instance_type": inst.get("InstanceType"),
                                     "private_ip": inst.get("PrivateIpAddress"),
-                                    "cpu_utilization_avg_pct": cpu_avg,
+                                    **usage_details,
                                 },
                                 dependencies=[sg["GroupId"] for sg in inst.get("SecurityGroups", [])]
                             )

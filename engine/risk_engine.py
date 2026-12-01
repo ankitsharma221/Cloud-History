@@ -5,6 +5,10 @@ from engine.models import RiskLevel, RiskVerdict, ResourceState, ResourceType
 from engine.linker import LinkedResource, Linker
 
 
+# Minimum CPU history (hours) before low CPU may count as "idle": 7 days
+MIN_IDLE_OBSERVATION_HOURS = 168
+
+
 class RiskEngine:
     """Evaluates whether a resource is safe to retire based on hard evidence."""
 
@@ -61,10 +65,19 @@ class RiskEngine:
         # Check CPU utilization
         if "cpu_utilization_avg_pct" in details:
             cpu = details["cpu_utilization_avg_pct"]
+            observed_hours = details.get("cpu_observed_hours")
             if cpu > 5.0:
                 evidence_against.append(f"CPU utilization active ({cpu:.1f}% avg)")
             elif cpu < 1.0:
-                evidence_for.append(f"Negligible CPU utilization ({cpu:.1f}% avg)")
+                # Live data carries its observation window. Too short a window cannot prove "idle"
+                # (a monthly batch job would look idle), so it is not counted as evidence for deletion.
+                if observed_hours is not None and observed_hours < MIN_IDLE_OBSERVATION_HOURS:
+                    missing_evidence.append(
+                        f"CPU history too short to prove idle ({observed_hours}h observed, "
+                        f"{MIN_IDLE_OBSERVATION_HOURS}h needed)"
+                    )
+                else:
+                    evidence_for.append(f"Negligible CPU utilization ({cpu:.1f}% avg)")
 
         # Check unattached duration (EBS)
         if "unattached_duration_days" in details:

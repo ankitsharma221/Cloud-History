@@ -347,27 +347,100 @@ with tab4:
 
         col_q1, col_q2 = st.columns(2)
 
+        # The server re-checks everything below. These controls only stop mistakes before the request.
+        server_is_live = os.getenv("APP_ENV", "development").lower() == "production"
+        env_mismatch = is_live_aws != server_is_live
+        has_active_quar = bool(active_quar and active_quar.status in ("watching", "quarantined"))
+
         with col_q1:
-            st.markdown("##### 🚀 1. Initiate Reversible Quarantine")
-            approver = st.text_input("Approving Engineer:", value="lead-sre@company.com", key="approver_input")
+            st.markdown("##### 🚀 1. Approval Gate & Quarantine")
+
+            if server_is_live:
+                st.error("⚠️ **LIVE MODE:** quarantine will take a real snapshot, isolate and STOP the resource in AWS.")
+            else:
+                st.info("🧪 **Simulation mode:** quarantine is only recorded. Nothing changes in AWS. "
+                        "Set `APP_ENV=production` to enable real actions.")
+
+            if env_mismatch:
+                st.warning(
+                    f"The data source selected in the sidebar ({'live AWS' if is_live_aws else 'seed data'}) does not match "
+                    f"the server mode (APP_ENV={'production' if server_is_live else 'development'}). "
+                    "Quarantine is disabled until they match."
+                )
+
+            can_proceed = True
+            needs_high_risk_ack = False
+            if verdict.verdict_blocked or verdict.risk_level == RiskLevel.BLOCKED:
+                st.error(f"🚫 **Locked:** verdict is BLOCKED. {verdict.block_reason}")
+                can_proceed = False
+            elif verdict.risk_level == RiskLevel.HIGH_RISK:
+                st.warning("⚠️ **HIGH RISK:** active dependencies or production use found. The owner must sign off explicitly.")
+                needs_high_risk_ack = True
+            else:
+                st.caption(f"Verdict: `{verdict.risk_level.value}`. Complete the sign-off below to unlock quarantine.")
+
+            if has_active_quar:
+                st.info("This resource is already in quarantine. Roll it back before starting a new one.")
+                can_proceed = False
+
+            approver = st.text_input("Approver (name or email):", value="", placeholder="e.g. lead-sre@company.com", key="approver_input")
             watch_days = st.slider("Observation Watch Window (days):", min_value=7, max_value=60, value=14)
 
-            if st.button("🛡️ Start Reversible Quarantine", type="primary", use_container_width=True):
+            high_risk_ack = True
+            if needs_high_risk_ack:
+                high_risk_ack = st.checkbox(
+                    f"The owner ({owner.name}) has explicitly approved quarantining this HIGH RISK resource.",
+                    key="high_risk_ack",
+                    disabled=not can_proceed,
+                )
+
+            signed_off = st.checkbox(
+                "I have reviewed the timeline, ownership and risk evidence and authorize this reversible quarantine.",
+                key="quarantine_signoff",
+                disabled=not can_proceed,
+            )
+
+            ready = can_proceed and signed_off and high_risk_ack and len(approver.strip()) >= 3 and not env_mismatch
+            if not ready:
+                st.caption("🔒 The button unlocks when an approver is named and every sign-off box above is checked.")
+
+            if st.button("🛡️ Start Reversible Quarantine", type="primary", use_container_width=True, disabled=not ready):
                 from mcp_tools.tools import start_safe_quarantine
-                res_q = start_safe_quarantine(res.id, approver, watch_days)
-                st.success(f"Resource placed in quarantine! Snapshot ID: `{res_q.get('snapshot_id')}`")
-                st.rerun()
+                res_q = start_safe_quarantine(res.id, approver.strip(), watch_days, acknowledge_high_risk=needs_high_risk_ack)
+                if "detail" in res_q:
+                    st.error(f"Quarantine refused: {res_q['detail']}")
+                else:
+                    st.success(f"{res_q.get('message')}  Snapshot: `{res_q.get('snapshot_id')}`")
+                    st.rerun()
 
         with col_q2:
             st.markdown("##### ⏪ 2. Emergency Rollback")
+            st.caption("Restores the original security groups and starts the instance again. Snapshots are kept.")
             rollback_reason = st.text_input("Rollback Reason:", placeholder="e.g. Dependent batch job reported connection refused")
 
-            if st.button("🚨 Roll Back Quarantine Immediately", use_container_width=True):
+            # The result is kept in session state because st.rerun() would otherwise erase the message.
+            last_rb = st.session_state.get("last_rollback")
+            if last_rb and last_rb["resource_id"] == res.id:
+                st.success(
+                    f"✅ Rollback complete for `{res.id}`" + (" (simulation, AWS untouched)" if last_rb["mode"] == "simulation" else " (live AWS)")
+                )
+                for action in last_rb["actions"]:
+                    st.markdown(f"- {action}")
+
+            if st.button("🚨 Roll Back Quarantine Immediately", use_container_width=True, disabled=not has_active_quar):
                 if rollback_reason.strip():
                     from mcp_tools.tools import rollback_quarantine
                     res_rb = rollback_quarantine(res.id, rollback_reason.strip())
-                    st.warning(f"Quarantine rolled back! State restored to `{res_rb.get('restored_state')}`.")
-                    st.rerun()
+                    if "detail" in res_rb:
+                        st.session_state.pop("last_rollback", None)
+                        st.error(f"Rollback failed: {res_rb['detail']}")
+                    else:
+                        st.session_state["last_rollback"] = {
+                            "resource_id": res.id,
+                            "actions": res_rb.get("actions_taken", []),
+                            "mode": res_rb.get("mode"),
+                        }
+                        st.rerun()
                 else:
                     st.warning("Please provide a rollback reason.")
 
