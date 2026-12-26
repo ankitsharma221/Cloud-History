@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 import boto3
@@ -13,12 +13,48 @@ from engine.models import Resource, ResourceType, ResourceState
 logger = logging.getLogger(__name__)
 
 
+import os
+
+# Estimated on-demand hourly pricing benchmarks for common EC2 instance types
+EC2_HOURLY_ESTIMATES = {
+    "t2.nano": 0.0058,
+    "t2.micro": 0.0116,
+    "t2.small": 0.0230,
+    "t2.medium": 0.0464,
+    "t3.nano": 0.0052,
+    "t3.micro": 0.0104,
+    "t3.small": 0.0208,
+    "t3.medium": 0.0416,
+    "t3.large": 0.0832,
+    "m5.large": 0.0960,
+    "m5.xlarge": 0.1920,
+    "c5.large": 0.0850,
+    "c5.xlarge": 0.1700,
+    "c5.2xlarge": 0.3400,
+}
+
+# How far back to read CloudWatch CPU history when judging whether an instance is idle
+CPU_LOOKBACK_DAYS = 14
+
+
+
+
+def estimate_ec2_monthly_cost(instance_type: Optional[str]) -> float:
+    """Calculate approximate monthly cost based on 730 monthly hours."""
+    hourly = EC2_HOURLY_ESTIMATES.get(instance_type or "", 0.05)
+    return round(hourly * 730.0, 2)
+
+
 class AWSCollector:
     """Discovers AWS resources via live boto3 API or seed data fallback."""
 
-    def __init__(self, region_name: str = "us-east-1", use_seed: bool = True):
-        self.region_name = region_name
-        self.use_seed = use_seed
+    def __init__(self, region_name: Optional[str] = None, use_seed: Optional[bool] = None):
+        self.region_name = region_name or os.getenv("AWS_REGION", "ap-south-1")
+        # If use_seed is not explicitly passed, check APP_ENV or AWS credentials
+        if use_seed is not None:
+            self.use_seed = use_seed
+        else:
+            self.use_seed = (os.getenv("APP_ENV", "development").lower() != "production")
         self.seed_dir = Path(__file__).resolve().parent.parent.parent / "db" / "seed_data"
 
     def collect_all_resources(self) -> List[Resource]:
@@ -40,6 +76,38 @@ class AWSCollector:
                     for inst in res.get("Instances", []):
                         tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
                         name = tags.get("Name", inst["InstanceId"])
+                        # Real CPU history only. No data means "unknown", never "idle".
+                        usage_details = {}
+                        try:
+                            cw = boto3.client("cloudwatch", region_name=self.region_name)
+                            metric_res = cw.get_metric_data(
+                                MetricDataQueries=[
+                                    {
+                                        "Id": "cpu",
+                                        "MetricStat": {
+                                            "Metric": {
+                                                "Namespace": "AWS/EC2",
+                                                "MetricName": "CPUUtilization",
+                                                "Dimensions": [{"Name": "InstanceId", "Value": inst["InstanceId"]}],
+                                            },
+                                            "Period": 3600,
+                                            "Stat": "Average",
+                                        },
+                                        "ReturnData": True,
+                                    }
+                                ],
+                                StartTime=datetime.now(timezone.utc) - timedelta(days=CPU_LOOKBACK_DAYS),
+                                EndTime=datetime.now(timezone.utc),
+                            )
+                            values = metric_res["MetricDataResults"][0].get("Values", [])
+                            if values:
+                                usage_details = {
+                                    "cpu_utilization_avg_pct": round(float(sum(values) / len(values)), 2),
+                                    "cpu_observed_hours": len(values),
+                                }
+                        except Exception as e:
+                            logger.warning(f"CloudWatch CPU lookup failed for {inst['InstanceId']}: {e}")
+
                         results.append(
                             Resource(
                                 id=inst["InstanceId"],
@@ -49,10 +117,11 @@ class AWSCollector:
                                 created_at=inst.get("LaunchTime"),
                                 tags=tags,
                                 state=ResourceState(inst["State"]["Name"].lower()) if inst.get("State") else ResourceState.RUNNING,
-                                cost_per_month=150.0,
+                                cost_per_month=estimate_ec2_monthly_cost(inst.get("InstanceType")),
                                 details={
                                     "instance_type": inst.get("InstanceType"),
                                     "private_ip": inst.get("PrivateIpAddress"),
+                                    **usage_details,
                                 },
                                 dependencies=[sg["GroupId"] for sg in inst.get("SecurityGroups", [])]
                             )

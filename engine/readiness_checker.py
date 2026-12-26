@@ -57,7 +57,8 @@ class ReadinessChecker:
             signals["GitHub Repository & PRs"] = False
 
         # 5. CloudWatch Metrics & Flow Logs
-        # In seed/demo mode, metrics are embedded in resource details
+        # Available only if at least one resource actually returned usage data.
+        # (A reachable CloudWatch API with no datapoints does not count.)
         has_metrics = False
         try:
             for r in self.aws.collect_all_resources():

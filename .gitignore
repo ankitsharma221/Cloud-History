@@ -8,3 +8,8 @@ __pycache__/
 .pytest_cache/
 .bob/
 .terraform/
+
+# Terraform state: contains account IDs and resource details, never commit
+*.tfstate
+*.tfstate.*
+crash.log
