@@ -31,6 +31,7 @@ cloud-resource-archaeologist/
 │   └── collectors/            ← One file per data source
 ├── db/                        ← Storage + seed data
 ├── api/                       ← FastAPI REST server
+├── auth/                      ← Accounts, roles and sign-in
 ├── mcp_tools/                 ← MCP tools for AI agent
 ├── agent/                     ← ICA agent config
 └── tests/                     ← Automated tests
@@ -58,21 +59,29 @@ cp .env.example .env
 python -m db.database
 ```
 
-### 4. Run the API
+### 4. Create the first admin
+Everyone has to sign in, so create one account on the server first. It prints a temporary password;
+you choose your own when you sign in.
+```bash
+python -m auth.manage add-admin
+```
+
+### 5. Run the API
 ```bash
 uvicorn api.main:app --reload
 ```
 
 API docs available at: http://localhost:8000/docs
 
-### 5. Launch the Web UI Dashboard
+### 6. Launch the Web UI Dashboard
 ```bash
 streamlit run ui/app.py
 ```
 
 Dashboard available at: http://localhost:8501
 
-### 6. Run tests
+### 7. Run tests
+Tests use their own temporary database and never read a real AWS account.
 ```bash
 pytest -v
 ```
@@ -102,6 +111,37 @@ The main fake resources included:
 | dev-test-instance | EC2 | Manual creation, unknown owner |
 | sg-legacy-open | Security Group | Wide-open ports, 3 years old |
 | agent-load-test | EC2 | Created by an AI agent, idle 35 days |
+
+---
+
+## Sign-In and Roles
+
+| Role | Can do |
+|---|---|
+| Viewer | See everything and check who is knocking |
+| Approver | Also confirm owners, cut a server's network, stop it and undo it |
+| Admin | Also add users, change roles, reset passwords and read the activity log |
+
+- The approver of a decision is always the signed-in person. Nobody can type another name.
+- Role changes and turned-off accounts work at once, also for people who are signed in.
+- Five wrong passwords lock an account for 15 minutes. A session lasts 8 hours.
+- Refreshing the browser page signs you out of the dashboard.
+- Passwords need 15 characters or more. Only scrypt hashes are stored.
+- The AI agent has read-only tools. It cannot approve, stop or undo anything.
+
+Locked out admin? Run `python -m auth.manage reset-password` on the server.
+
+**Before other people use it over a network, put it behind HTTPS**, for example with a reverse proxy.
+Without HTTPS, passwords travel unprotected. Company single sign-on is not supported yet.
+
+### Use the API
+
+```bash
+curl -X POST http://localhost:8000/login -H "Content-Type: application/json" -d '{"email": "<email>", "password": "<password>"}'
+```
+
+Send the returned token with every request: `Authorization: Bearer <token>`.
+Only `/health` and `/login` work without it. The API description at `/docs` is also public.
 
 ---
 

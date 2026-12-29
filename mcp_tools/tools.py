@@ -3,7 +3,7 @@
 import json
 from typing import Any, Dict, List, Optional
 from engine.linker import Linker
-from engine.live_mode import is_live_mode
+from engine.live_mode import LiveDataError, is_live_mode
 from engine.timeline_builder import TimelineBuilder
 from engine.origin_detector import detect_origin
 from engine.owner_resolver import OwnerResolver
@@ -146,38 +146,55 @@ def get_deletion_risk_verdict(resource_id: str) -> Dict[str, Any]:
     return verdict.model_dump()
 
 
-def start_safe_quarantine(
-    resource_id: str,
-    approved_by: str,
-    watch_period_days: int = 14,
-    acknowledge_high_risk: bool = False,
-) -> Dict[str, Any]:
-    """Initiate reversible decommissioning: creates backup snapshot, isolates resource, and starts observation window.
+# ── Actions for signed-in people ─────────────────────────────────────────────
+# Used by the dashboard. They need a person's session token, so they must not be given to an AI agent.
+# A refusal comes back as {"detail": "..."} rather than raising.
 
-    A server keeps running so that check_who_is_knocking can show who still needs it.
-    This is a HUMAN-ONLY action. It is used by the dashboard and API, and must not be given to an AI agent.
-    The server refuses BLOCKED resources, and HIGH_RISK ones unless acknowledge_high_risk is set.
-    A refusal comes back as {"detail": "..."} rather than raising.
-
-    Args:
-        resource_id: AWS resource identifier
-        approved_by: Engineer email/name approving quarantine
-        watch_period_days: Observation duration before final deletion (default: 14 days)
-        acknowledge_high_risk: True only if the owner has explicitly signed off on a HIGH_RISK resource
-    """
+def _post_as(token: str, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """Send a request to the API as the signed-in user. The API checks the session and the role."""
     from api.main import app
     from fastapi.testclient import TestClient
 
-    client = TestClient(app)
-    response = client.post(
-        f"/resources/{resource_id}/quarantine",
-        json={
-            "approved_by": approved_by,
-            "watch_period_days": watch_period_days,
-            "acknowledge_high_risk": acknowledge_high_risk,
-        },
-    )
-    return response.json()
+    return TestClient(app).post(path, json=body, headers={"Authorization": f"Bearer {token}"}).json()
+
+
+def start_safe_quarantine(
+    token: str, resource_id: str, watch_period_days: int = 14, acknowledge_high_risk: bool = False,
+) -> Dict[str, Any]:
+    """Back up a resource, cut its network and start the watch period. A server keeps running.
+
+    BLOCKED resources are refused, and HIGH_RISK ones too unless acknowledge_high_risk is set.
+    """
+    return _post_as(token, f"/resources/{resource_id}/quarantine", {
+        "watch_period_days": watch_period_days, "acknowledge_high_risk": acknowledge_high_risk,
+    })
+
+
+def stop_quarantined_server(token: str, resource_id: str, acknowledge_knocks: bool = False) -> Dict[str, Any]:
+    """Stop a server whose network was already cut, after a fresh knocking check."""
+    return _post_as(token, f"/resources/{resource_id}/stop", {"acknowledge_knocks": acknowledge_knocks})
+
+
+def rollback_quarantine(token: str, resource_id: str, reason: str) -> Dict[str, Any]:
+    """Undo a quarantine and restore the resource."""
+    return _post_as(token, f"/resources/{resource_id}/rollback", {"reason": reason})
+
+
+# ── Read-only tools for quarantined resources ────────────────────────────────
+
+def _read(route, resource_id: str) -> Any:
+    """Run a read-only API function in this process."""
+    from fastapi import HTTPException
+
+    db = SessionLocal()
+    try:
+        return route(resource_id, db)
+    except HTTPException as e:
+        return {"detail": e.detail}
+    except LiveDataError as e:
+        return {"detail": str(e)}
+    finally:
+        db.close()
 
 
 def check_who_is_knocking(resource_id: str) -> Dict[str, Any]:
@@ -189,49 +206,10 @@ def check_who_is_knocking(resource_id: str) -> Dict[str, Any]:
     Args:
         resource_id: AWS resource identifier of a server in quarantine
     """
-    from api.main import app
-    from fastapi.testclient import TestClient
+    from api import main
 
-    return TestClient(app).post(f"/resources/{resource_id}/knock-check").json()
-
-
-def stop_quarantined_server(resource_id: str, approved_by: str, acknowledge_knocks: bool = False) -> Dict[str, Any]:
-    """Stop a server whose network was already cut, after a fresh knocking check.
-
-    This is a HUMAN-ONLY action, like start_safe_quarantine, and must not be given to an AI agent.
-    A refusal comes back as {"detail": "..."} rather than raising.
-
-    Args:
-        resource_id: AWS resource identifier of a server in quarantine
-        approved_by: Engineer email/name approving the stop
-        acknowledge_knocks: True only if a person accepts stopping it although the check is not quiet
-    """
-    from api.main import app
-    from fastapi.testclient import TestClient
-
-    response = TestClient(app).post(
-        f"/resources/{resource_id}/stop",
-        json={"approved_by": approved_by, "acknowledge_knocks": acknowledge_knocks},
-    )
-    return response.json()
-
-
-def rollback_quarantine(resource_id: str, reason: str) -> Dict[str, Any]:
-    """Immediately undo quarantine and restore resource to previous active state.
-
-    Args:
-        resource_id: AWS resource identifier
-        reason: Explanation for rollback (e.g. dependency alert or unexpected traffic)
-    """
-    from api.main import app
-    from fastapi.testclient import TestClient
-
-    client = TestClient(app)
-    response = client.post(
-        f"/resources/{resource_id}/rollback",
-        json={"reason": reason}
-    )
-    return response.json()
+    report = _read(main.check_who_is_knocking, resource_id)
+    return report if isinstance(report, dict) else report.model_dump(mode="json")
 
 
 def get_resource_audit_trail(resource_id: str) -> Dict[str, Any]:
@@ -240,9 +218,6 @@ def get_resource_audit_trail(resource_id: str) -> Dict[str, Any]:
     Args:
         resource_id: AWS resource identifier
     """
-    from api.main import app
-    from fastapi.testclient import TestClient
+    from api import main
 
-    client = TestClient(app)
-    response = client.get(f"/resources/{resource_id}/audit")
-    return response.json()
+    return _read(main.get_audit_trail, resource_id)

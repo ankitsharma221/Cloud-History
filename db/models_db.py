@@ -224,3 +224,40 @@ class DBKnockCheck(Base):
     checked_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     status = Column(String(32), nullable=False)
     report_json = Column(Text, nullable=False)
+
+
+class DBUser(Base):
+    """A person who can sign in."""
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    email = Column(String(254), unique=True, index=True, nullable=False)
+    name = Column(String(120), nullable=False)
+    role = Column(String(32), nullable=False)
+    password_hash = Column(String(256), nullable=False)
+    must_change_password = Column(Boolean, default=True, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    wrong_passwords = Column(Integer, default=0, nullable=False)
+    locked_until = Column(DateTime, nullable=True)
+    last_sign_in_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class DBSignIn(Base):
+    """An open session. Holds only a hash of the token, so it cannot be used to sign in."""
+    __tablename__ = "sign_ins"
+
+    token_hash = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+
+
+class DBActivity(Base):
+    """Who did what: sign-ins, account changes and quarantine decisions."""
+    __tablename__ = "activity"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    at = Column(DateTime, nullable=False)
+    who = Column(String(254), nullable=False, index=True)
+    action = Column(String(64), nullable=False)
+    detail = Column(Text, default="", nullable=False)

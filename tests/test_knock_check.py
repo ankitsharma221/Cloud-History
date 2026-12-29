@@ -5,11 +5,9 @@ from datetime import datetime, timedelta, timezone
 
 import boto3
 import pytest
-from fastapi.testclient import TestClient
 from moto import mock_aws
 
 import api.main as api_main
-from api.main import app
 from db.database import load_seed_data
 from engine.collectors import flow_log_collector
 from engine.collectors.flow_log_collector import FlowLogCollector
@@ -19,6 +17,7 @@ from engine.live_mode import LiveDataError
 from engine.models import KnockStatus, Resource, ResourceType
 from engine.quarantine_executor import QUARANTINE_SG_NAME, QuarantineError, QuarantineExecutor
 from mcp_tools import tools
+from tests.helpers import signed_in_client
 
 DEFAULT_FORMAT = (
     "${version} ${account-id} ${interface-id} ${srcaddr} ${dstaddr} ${srcport} ${dstport} ${protocol} "
@@ -310,7 +309,7 @@ BUSY, UNUSED, STOPPED, VOLUME = "i-0b2c3d4e5f6a7b8c9", "i-0d4e5f6a7b8c9d0e1", "i
 @pytest.fixture
 def client():
     load_seed_data(force_reload=True)
-    yield TestClient(app)
+    yield signed_in_client()
     load_seed_data(force_reload=True)
 
 
@@ -319,25 +318,25 @@ def _post(client, resource_id, action, **body):
 
 
 def test_quiet_server_can_be_stopped_and_rolled_back(client):
-    assert _post(client, UNUSED, "quarantine", approved_by="ankit").json()["status"] == "watching"
+    assert _post(client, UNUSED, "quarantine").json()["status"] == "watching"
     report = _post(client, UNUSED, "knock-check").json()
     assert (report["status"], report["simulated"]) == ("quiet", True)
     assert report["watched_from"] < report["checked_at"], "sample dates must not be in the future"
-    stopped = _post(client, UNUSED, "stop", approved_by="ankit").json()
+    stopped = _post(client, UNUSED, "stop").json()
     assert (stopped["status"], stopped["mode"]) == ("quarantined", "simulation")
-    assert _post(client, UNUSED, "stop", approved_by="ankit").status_code == 400
+    assert _post(client, UNUSED, "stop").status_code == 400
     assert _post(client, UNUSED, "knock-check").status_code == 400
     assert _post(client, UNUSED, "rollback", reason="test").json()["status"] == "rolled_back"
 
 
 def test_busy_server_is_not_stopped_without_acknowledgement(client):
-    _post(client, BUSY, "quarantine", approved_by="ankit")
-    refused = _post(client, BUSY, "stop", approved_by="ankit")
+    _post(client, BUSY, "quarantine")
+    refused = _post(client, BUSY, "stop")
     assert refused.status_code == 409 and "still tried to use" in refused.json()["detail"]
     audit = client.get(f"/resources/{BUSY}/audit").json()["quarantine_workflows"][0]
     assert audit["status"] == "watching" and audit["problem_detected"]
     assert audit["knock_checks"][0]["visitors"][0]["name"].startswith("nightly-report-runner")
-    assert _post(client, BUSY, "stop", approved_by="ankit", acknowledge_knocks=True).status_code == 200
+    assert _post(client, BUSY, "stop", acknowledge_knocks=True).status_code == 200
     logs = client.get(f"/resources/{BUSY}/audit").json()["quarantine_workflows"][0]["logs"]
     assert any("although the knocking check says 'knocks_found'" in line for line in logs)
 
@@ -345,17 +344,16 @@ def test_busy_server_is_not_stopped_without_acknowledgement(client):
 def test_requests_that_make_no_sense_are_refused(client):
     assert _post(client, "i-nope", "knock-check").status_code == 404
     assert _post(client, UNUSED, "knock-check").status_code == 400, "not in quarantine"
-    assert _post(client, UNUSED, "stop", approved_by="").status_code == 422
-    _post(client, VOLUME, "quarantine", approved_by="ankit")
+    _post(client, VOLUME, "quarantine")
     assert _post(client, VOLUME, "knock-check").status_code == 400
-    _post(client, STOPPED, "quarantine", approved_by="ankit", acknowledge_high_risk=True)
+    _post(client, STOPPED, "quarantine", acknowledge_high_risk=True)
     if client.get(f"/resources/{STOPPED}/audit").json()["quarantine_workflows"]:
         assert _post(client, STOPPED, "knock-check").json()["status"] == "unknown"
-        assert _post(client, STOPPED, "stop", approved_by="ankit").status_code == 400
+        assert _post(client, STOPPED, "stop").status_code == 400
 
 
 def test_agent_tool_reports_knocks(client):
-    _post(client, BUSY, "quarantine", approved_by="ankit")
+    _post(client, BUSY, "quarantine")
     assert tools.check_who_is_knocking(BUSY)["status"] == "knocks_found"
 
 
@@ -375,8 +373,8 @@ def test_failed_live_stop_keeps_the_server_in_the_watching_step(client, monkeypa
     monkeypatch.setattr(api_main, "_is_live_mode", lambda: True)
     monkeypatch.setattr(api_main, "QuarantineExecutor", Executor)
     monkeypatch.setattr(api_main, "check_live_server", unknown)
-    assert "still running and still billed" in _post(client, UNUSED, "quarantine", approved_by="ankit").json()["message"]
-    assert _post(client, UNUSED, "stop", approved_by="ankit").status_code == 409, "unknown is not quiet"
-    assert _post(client, UNUSED, "stop", approved_by="ankit", acknowledge_knocks=True).status_code == 502
+    assert "still running and still billed" in _post(client, UNUSED, "quarantine").json()["message"]
+    assert _post(client, UNUSED, "stop").status_code == 409, "unknown is not quiet"
+    assert _post(client, UNUSED, "stop", acknowledge_knocks=True).status_code == 502
     workflow = client.get(f"/resources/{UNUSED}/audit").json()["quarantine_workflows"][0]
     assert workflow["status"] == "watching" and "STOP FAILED" in workflow["logs"][-1]

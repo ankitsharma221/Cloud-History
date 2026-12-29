@@ -13,6 +13,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import html
+
 import streamlit as st
 import pandas as pd
 from datetime import datetime
@@ -28,16 +30,14 @@ from engine.origin_detector import detect_origin
 from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
 from engine.readiness_checker import ReadinessChecker
+from auth import accounts
 from db.database import SessionLocal, init_db, load_seed_data
-from db.models_db import DBResource, DBKnockCheck, DBOwner, DBQuarantine, DBEvent
-from db.owner_records import confirmed_owners
+from db.models_db import DBKnockCheck, DBQuarantine
+from db.owner_records import confirmed_owners, save_owner_feedback
 from engine.collectors.flow_log_collector import FlowLogCollector
 from engine.models import KnockReport, KnockStatus, RiskLevel, ConfidenceLevel, OriginKind, ResourceType
 
-import os
-from dotenv import load_dotenv
-
-load_dotenv(".env")
+from ui.sign_in import account_sidebar, password_page, require_sign_in, users_page
 
 # Initialize database
 init_db()
@@ -65,6 +65,26 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+# ── Sign-in ──────────────────────────────────────────────────────────────────
+
+# Nothing below runs, and no AWS data is read, until someone has signed in.
+account_db = SessionLocal()
+try:
+    user = require_sign_in(account_db)
+    page = account_sidebar(account_db, user)
+    if page == "Users":
+        users_page(account_db, user)
+        st.stop()
+    if page == "My Password":
+        password_page(account_db, user)
+        st.stop()
+    user_email = user.email
+    can_approve = accounts.allows(user, accounts.Role.APPROVER)
+finally:
+    account_db.close()
+
+APPROVERS_ONLY = "🔒 Your role can look but not change anything. Ask an approver or an admin."
+
 # Engines
 linker = Linker()
 timeline_builder = TimelineBuilder()
@@ -78,6 +98,23 @@ ORIGIN_LABELS = {
     OriginKind.AWS_SERVICE: "☁️ AWS service",
     OriginKind.UNKNOWN: "❔ Unknown",
 }
+
+
+def save_owner_answer(suggested, correction, message):
+    """Store a confirmed or corrected owner, together with who gave the answer."""
+    if not can_approve:
+        st.error(APPROVERS_ONLY)
+        return
+    db = SessionLocal()
+    try:
+        save_owner_feedback(db, suggested, True, correction)
+        accounts.record(db, user_email, "answered owner question",
+                        f"{suggested.resource_id}: {correction or 'confirmed ' + suggested.name}")
+        db.commit()
+    finally:
+        db.close()
+    st.session_state["owner_saved"] = {"resource_id": suggested.resource_id, "message": message}
+    st.rerun()
 
 
 def show_knocks(title, knocks, address_label):
@@ -146,19 +183,21 @@ def show_knock_steps(resource_id, quarantine, db, can_act):
         st.success("This server is stopped. You can still roll it back.")
         return
     st.caption("The server is billed until it is stopped. A new check runs first.")
-    stop_approver = st.text_input("Approver for stopping (name or email):", key="stop_approver")
+    if not can_approve:
+        st.caption(APPROVERS_ONLY)
+        return
     accepted = True
     if report is None or report.status != KnockStatus.QUIET:
         accepted = st.checkbox(
             "The check is not quiet. I still want to stop this server and I accept the risk.",
             key=f"acknowledge_knocks_{resource_id}",
         )
-    ready = can_act and report is not None and accepted and len(stop_approver.strip()) >= 3
+    ready = can_act and report is not None and accepted
     if not ready:
-        st.caption("🔒 The button unlocks after a check, with an approver named and any box above checked.")
+        st.caption("🔒 The button unlocks after a check, with any box above checked.")
     if st.button("⏹️ Stop Server", disabled=not ready, key="stop_server"):
         result = stop_quarantined_server(
-            resource_id, stop_approver.strip(), acknowledge_knocks=report.status != KnockStatus.QUIET
+            st.session_state["token"], resource_id, acknowledge_knocks=report.status != KnockStatus.QUIET
         )
         if "detail" in result:
             st.error(result["detail"])
@@ -386,7 +425,7 @@ with tab1:
     st.markdown("##### 📅 Chronological Provenance Story")
     if story:
         for s in story:
-            st.markdown(f'<div class="timeline-item">{s}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="timeline-item">{html.escape(s)}</div>', unsafe_allow_html=True)
     else:
         st.info("No CloudTrail or Git audit events found within current log retention window.")
 
@@ -395,7 +434,7 @@ with tab2:
     st.markdown(f"#### Ownership Attribution for `{res.id}`")
 
     conf_badge_class = "badge-high" if owner.confidence == ConfidenceLevel.HIGH else ("badge-med" if owner.confidence == ConfidenceLevel.MEDIUM else "badge-low")
-    st.markdown(f"**Attributed Owner:** {owner.name} <span class='{conf_badge_class}'>{owner.confidence.value} CONFIDENCE</span>", unsafe_allow_html=True)
+    st.markdown(f"**Attributed Owner:** {html.escape(owner.name)} <span class='{conf_badge_class}'>{owner.confidence.value} CONFIDENCE</span>", unsafe_allow_html=True)
     st.write(f"**Source Step:** `{owner.source.value}`")
     st.write(f"**Reasoning:** {owner.explanation}")
 
@@ -410,57 +449,19 @@ with tab2:
 
     col_c1, col_c2 = st.columns([1, 2])
     with col_c1:
-        if st.button("✅ Confirm Correct Owner", use_container_width=True):
-            db = SessionLocal()
-            try:
-                db_owner = db.query(DBOwner).filter(DBOwner.resource_id == res.id).first()
-                if not db_owner:
-                    db_owner = DBOwner(
-                        resource_id=res.id,
-                        name=owner.name,
-                        team=owner.team,
-                        email=owner.email,
-                        confidence=owner.confidence.value,
-                        source=owner.source.value,
-                        explanation=owner.explanation
-                    )
-                    db.add(db_owner)
-                db_owner.confirmed_by_user = True
-                db.commit()
-                st.session_state["owner_saved"] = {
-                    "resource_id": res.id, "message": f"Owner confirmed: {owner.name}",
-                }
-                st.rerun()
-            finally:
-                db.close()
+        if st.button("✅ Confirm Correct Owner", use_container_width=True, disabled=not can_approve):
+            save_owner_answer(owner, None, f"Owner confirmed: {owner.name}")
 
     with col_c2:
-        new_owner_input = st.text_input("Or assign corrected owner/team:", placeholder="e.g. SRE Platform Team")
-        if st.button("💾 Submit Correction"):
+        new_owner_input = st.text_input(
+            "Or assign corrected owner/team:", placeholder="e.g. SRE Platform Team", disabled=not can_approve)
+        if st.button("💾 Submit Correction", disabled=not can_approve):
             if new_owner_input.strip():
-                db = SessionLocal()
-                try:
-                    db_owner = db.query(DBOwner).filter(DBOwner.resource_id == res.id).first()
-                    if not db_owner:
-                        db_owner = DBOwner(
-                            resource_id=res.id,
-                            name=new_owner_input.strip(),
-                            confidence="HIGH",
-                            source="owner_tag",
-                            explanation="Human admin verified"
-                        )
-                        db.add(db_owner)
-                    db_owner.confirmed_by_user = True
-                    db_owner.user_correction = new_owner_input.strip()
-                    db.commit()
-                    st.session_state["owner_saved"] = {
-                        "resource_id": res.id, "message": f"Owner changed to: {new_owner_input.strip()}",
-                    }
-                    st.rerun()
-                finally:
-                    db.close()
+                save_owner_answer(owner, new_owner_input.strip(), f"Owner changed to: {new_owner_input.strip()}")
             else:
                 st.warning("Please type a valid owner name.")
+    if not can_approve:
+        st.caption(APPROVERS_ONLY)
 
 # ── Tab 3: Risk Verdict ──────────────────────────────────────────────────────
 with tab3:
@@ -559,7 +560,11 @@ with tab4:
                 else:
                     st.warning(f"⚠️ {knock_message} Without them you cannot see who is knocking. The README shows how to turn them on.")
 
-            approver = st.text_input("Approver (name or email):", value="", placeholder="e.g. lead-sre@company.com", key="approver_input")
+            if can_approve:
+                st.markdown(f"Approver: **{user_email}** (you)")
+            else:
+                st.caption(APPROVERS_ONLY)
+                can_proceed = False
             watch_days = st.slider("Observation Watch Window (days):", min_value=7, max_value=60, value=14)
 
             high_risk_ack = True
@@ -576,13 +581,13 @@ with tab4:
                 disabled=not can_proceed,
             )
 
-            ready = can_proceed and signed_off and high_risk_ack and len(approver.strip()) >= 3 and not env_mismatch
+            ready = can_proceed and signed_off and high_risk_ack and not env_mismatch
             if not ready:
-                st.caption("🔒 The button unlocks when an approver is named and every sign-off box above is checked.")
+                st.caption("🔒 The button unlocks when every sign-off box above is checked.")
 
             if st.button("✂️ Back Up and Cut Network" if is_server else "🛡️ Start Reversible Quarantine", type="primary", use_container_width=True, disabled=not ready):
                 from mcp_tools.tools import start_safe_quarantine
-                res_q = start_safe_quarantine(res.id, approver.strip(), watch_days, acknowledge_high_risk=needs_high_risk_ack)
+                res_q = start_safe_quarantine(st.session_state["token"], res.id, watch_days, acknowledge_high_risk=needs_high_risk_ack)
                 if "detail" in res_q:
                     st.error(f"Quarantine refused: {res_q['detail']}")
                 else:
@@ -604,10 +609,10 @@ with tab4:
                 for action in last_rb["actions"]:
                     st.markdown(f"- {action}")
 
-            if st.button("🚨 Roll Back Quarantine Immediately", use_container_width=True, disabled=not has_active_quar):
+            if st.button("🚨 Roll Back Quarantine Immediately", use_container_width=True, disabled=not (has_active_quar and can_approve)):
                 if rollback_reason.strip():
                     from mcp_tools.tools import rollback_quarantine
-                    res_rb = rollback_quarantine(res.id, rollback_reason.strip())
+                    res_rb = rollback_quarantine(st.session_state["token"], res.id, rollback_reason.strip())
                     if "detail" in res_rb:
                         st.session_state.pop("last_rollback", None)
                         st.error(f"Rollback failed: {res_rb['detail']}")

@@ -8,16 +8,15 @@ import uuid
 
 import boto3
 import pytest
-from fastapi.testclient import TestClient
 from moto import mock_aws
 
 import api.main as api_main
-from api.main import app
 from db.database import load_seed_data
 from engine.models import Resource, ResourceState, ResourceType
 from engine.quarantine_executor import QUARANTINE_SG_NAME, QuarantineError, QuarantineExecutor
+from tests.helpers import signed_in_client
 
-client = TestClient(app)
+client = signed_in_client()
 
 LOW_RISK_ID = "vol-04d5e6f7a8b9c0d1e"
 HIGH_RISK_ID = "i-0a1b2c3d4e5f67890"
@@ -33,7 +32,7 @@ def clean_state():
 
 
 def _quarantine(resource_id, **overrides):
-    body = {"approved_by": "qa-sre@company.com", "watch_period_days": 7}
+    body = {"watch_period_days": 7}
     body.update(overrides)
     return client.post(f"/resources/{resource_id}/quarantine", json=body)
 
@@ -58,9 +57,10 @@ def test_high_risk_resource_is_allowed_with_acknowledgement():
     assert res.json()["status"] == "watching"
 
 
-def test_approver_name_is_required():
-    res = _quarantine(LOW_RISK_ID, approved_by="")
-    assert res.status_code == 422
+def test_approver_is_the_signed_in_user_whatever_the_request_says():
+    assert _quarantine(LOW_RISK_ID, approved_by="the-boss@company.com").status_code == 200
+    workflow = client.get(f"/resources/{LOW_RISK_ID}/audit").json()["quarantine_workflows"][0]
+    assert workflow["approved_by"] == client.get("/me").json()["email"]
 
 
 def test_unknown_resource_returns_404():

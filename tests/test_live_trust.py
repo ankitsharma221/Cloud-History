@@ -9,7 +9,6 @@ from datetime import datetime, timedelta, timezone
 import boto3
 import pytest
 from botocore.exceptions import NoCredentialsError
-from fastapi.testclient import TestClient
 from moto import mock_aws
 
 import api.main as api_main
@@ -21,6 +20,7 @@ from engine.collectors.github_collector import GitHubCollector
 from engine.collectors.terraform_collector import TerraformCollector
 from engine.linker import Linker
 from engine.live_mode import LiveDataError
+from tests.helpers import signed_in_client
 from engine.models import OwnerSource, ResourceState, RiskLevel
 from engine.owner_resolver import OwnerResolver
 from engine.readiness_checker import ReadinessChecker
@@ -146,7 +146,7 @@ def test_cloudtrail_outage_is_reported_and_does_not_hide_the_inventory(aws, clou
 def test_live_api_lists_real_resources_only(aws, cloudtrail, monkeypatch):
     vol = _volume(aws)
     monkeypatch.setattr(api_main, "linker", _live_linker())
-    client = TestClient(api_main.app)
+    client = signed_in_client()
     ids = {r["id"] for r in client.get("/resources").json()}
     assert vol in ids
     assert SEED_INSTANCE not in ids
@@ -157,7 +157,7 @@ def test_live_api_lists_real_resources_only(aws, cloudtrail, monkeypatch):
 def test_live_api_returns_503_when_aws_cannot_be_read(monkeypatch):
     monkeypatch.setattr(aws_mod, "boto3", _broken_boto3())
     monkeypatch.setattr(api_main, "linker", _live_linker())
-    client = TestClient(api_main.app)
+    client = signed_in_client()
     for path in ("/resources", f"/resources/{SEED_INSTANCE}", f"/resources/{SEED_INSTANCE}/verdict"):
         res = client.get(path)
         assert res.status_code == 503
@@ -226,9 +226,9 @@ def test_unproven_volume_cannot_be_quarantined(aws, cloudtrail, monkeypatch):
     vol = _volume(aws)
     cloudtrail.events = {vol: [_event("CreateVolume", 0)]}
     monkeypatch.setattr(api_main, "linker", _live_linker())
-    res = TestClient(api_main.app).post(
+    res = signed_in_client().post(
         f"/resources/{vol}/quarantine",
-        json={"approved_by": "qa@example.org", "acknowledge_high_risk": True},
+        json={"acknowledge_high_risk": True},
     )
     assert res.status_code == 409
 

@@ -9,9 +9,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from api import sign_in
+from api.sign_in import approver
+from auth import accounts
 from db.database import get_db, init_db, load_seed_data
-from db.models_db import DBResource, DBEvent, DBKnockCheck, DBOwner, DBRiskVerdict, DBQuarantine
-from db.owner_records import confirmed_owner
+from db.models_db import DBResource, DBEvent, DBKnockCheck, DBRiskVerdict, DBQuarantine, DBUser
+from db.owner_records import confirmed_owner, save_owner_feedback
 from engine.models import (
     Resource,
     Timeline,
@@ -45,8 +48,10 @@ if not is_live_mode():
 app = FastAPI(
     title="Cloud Resource Archaeologist API",
     description="Evidence-based cloud resource provenance, ownership resolution, risk evaluation, and reversible decommissioning.",
-    version="1.0.0"
+    version="1.0.0",
+    dependencies=[Depends(sign_in.signed_in_user)],
 )
+app.include_router(sign_in.router)
 
 
 @app.exception_handler(LiveDataError)
@@ -71,7 +76,6 @@ class OwnerConfirmRequest(BaseModel):
 
 class QuarantineRequest(BaseModel):
     """Request to initiate safe reversible decommissioning."""
-    approved_by: str = Field(..., min_length=3, description="Name or email of the approving engineer")
     watch_period_days: int = Field(14, ge=1, le=90, description="Duration of observation window")
     acknowledge_high_risk: bool = Field(
         False,
@@ -166,7 +170,6 @@ def _ensure_db_resource(linked, db: Session) -> DBResource:
 
 class StopRequest(BaseModel):
     """Request to stop a server whose network was already cut."""
-    approved_by: str = Field(..., min_length=3, description="Name or email of the approving engineer")
     acknowledge_knocks: bool = Field(
         False,
         description="Must be true to stop a server when the knocking check is not quiet.",
@@ -300,6 +303,7 @@ def get_resource_owner(resource_id: str, db: Session = Depends(get_db)):
 def confirm_or_correct_owner(
     resource_id: str,
     payload: OwnerConfirmRequest,
+    user: DBUser = Depends(approver),
     db: Session = Depends(get_db)
 ):
     """Confirm or correct the suggested owner, recording ground truth."""
@@ -309,23 +313,11 @@ def confirm_or_correct_owner(
 
     owner_guess = owner_resolver.resolve_owner(linked)
 
-    db_owner = db.query(DBOwner).filter(DBOwner.resource_id == resource_id).first()
-    if not db_owner:
-        db_owner = DBOwner(
-            resource_id=resource_id,
-            name=owner_guess.name,
-            team=owner_guess.team,
-            email=owner_guess.email,
-            confidence=owner_guess.confidence.value,
-            source=owner_guess.source.value,
-            explanation=owner_guess.explanation
-        )
-        db.add(db_owner)
-
-    db_owner.confirmed_by_user = payload.confirmed
-    if payload.corrected_owner:
-        db_owner.user_correction = payload.corrected_owner
-
+    save_owner_feedback(db, owner_guess, payload.confirmed, payload.corrected_owner)
+    accounts.record(
+        db, user.email, "answered owner question",
+        f"{resource_id}: {payload.corrected_owner or ('confirmed ' if payload.confirmed else 'rejected ') + owner_guess.name}",
+    )
     db.commit()
 
     return {
@@ -372,6 +364,7 @@ def get_resource_verdict(resource_id: str, db: Session = Depends(get_db)):
 def start_quarantine(
     resource_id: str,
     payload: QuarantineRequest,
+    user: DBUser = Depends(approver),
     db: Session = Depends(get_db)
 ):
     """Start reversible quarantine: create backup snapshot, isolate resource, and start watch period.
@@ -392,7 +385,7 @@ def start_quarantine(
     live = _is_live_mode()
     is_server = linked.resource.resource_type == ResourceType.EC2_INSTANCE
     logs = [
-        f"[{now.isoformat()}] Quarantine initiated by {payload.approved_by}",
+        f"[{now.isoformat()}] Quarantine initiated by {user.email}",
         f"[{now.isoformat()}] Gate passed: verdict {verdict.risk_level.value}"
         + (" (high risk acknowledged by approver)" if verdict.risk_level == RiskLevel.HIGH_RISK else ""),
     ]
@@ -424,7 +417,7 @@ def start_quarantine(
         resource_id=resource_id,
         status="watching",
         initiated_at=now,
-        approved_by=payload.approved_by,
+        approved_by=user.email,
         snapshot_id=snapshot_id,
         watch_period_days=payload.watch_period_days,
         watch_until=watch_until,
@@ -435,6 +428,7 @@ def start_quarantine(
 
     db_res.state = "quarantined"
     db.add(quarantine_rec)
+    accounts.record(db, user.email, "started quarantine", f"{resource_id} ({mode}, {verdict.risk_level.value})")
     db.commit()
 
     return {
@@ -521,7 +515,12 @@ def check_who_is_knocking(resource_id: str, db: Session = Depends(get_db)):
 
 
 @app.post("/resources/{resource_id}/stop", response_model=Dict[str, Any], tags=["Decommissioning"])
-def stop_quarantined_server(resource_id: str, payload: StopRequest, db: Session = Depends(get_db)):
+def stop_quarantined_server(
+    resource_id: str,
+    payload: StopRequest,
+    user: DBUser = Depends(approver),
+    db: Session = Depends(get_db)
+):
     """Stop a server whose network was cut. Runs a fresh knocking check first.
 
     Refused unless the check is quiet, or the approver accepts the result with acknowledge_knocks.
@@ -540,7 +539,7 @@ def stop_quarantined_server(resource_id: str, payload: StopRequest, db: Session 
 
     now = datetime.now(timezone.utc)
     logs = quarantine.logs + [
-        f"[{now.isoformat()}] Stop approved by {payload.approved_by}"
+        f"[{now.isoformat()}] Stop approved by {user.email}"
         + ("" if report.status == KnockStatus.QUIET else f" although the knocking check says '{report.status.value}'")
     ]
     if aws_state:
@@ -554,6 +553,7 @@ def stop_quarantined_server(resource_id: str, payload: StopRequest, db: Session 
         actions = ["SIMULATION: no AWS changes made"]
     quarantine.logs = logs + [f"[{now.isoformat()}] {a}" for a in actions]
     quarantine.status = "quarantined"
+    accounts.record(db, user.email, "stopped server", f"{resource_id} (knocking check: {report.status.value})")
     db.commit()
 
     return {
@@ -571,6 +571,7 @@ def stop_quarantined_server(resource_id: str, payload: StopRequest, db: Session 
 def rollback_quarantine(
     resource_id: str,
     payload: RollbackRequest,
+    user: DBUser = Depends(approver),
     db: Session = Depends(get_db)
 ):
     """Roll back quarantine immediately, restoring the resource to its previous operational state."""
@@ -581,7 +582,7 @@ def rollback_quarantine(
     active_quarantine = _active_quarantine(resource_id, db)
     now = datetime.now(timezone.utc)
     logs = active_quarantine.logs
-    logs.append(f"[{now.isoformat()}] ROLLBACK TRIGGERED: {payload.reason}")
+    logs.append(f"[{now.isoformat()}] ROLLBACK TRIGGERED by {user.email}: {payload.reason}")
 
     # Restore previous operational state
     prev = active_quarantine.previous_state
@@ -607,7 +608,7 @@ def rollback_quarantine(
     active_quarantine.problem_detected = True
     active_quarantine.problem_details = payload.reason
     active_quarantine.logs = logs
-
+    accounts.record(db, user.email, "rolled back", f"{resource_id}: {payload.reason}")
     db.commit()
 
     return {

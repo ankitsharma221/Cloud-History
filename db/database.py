@@ -6,13 +6,19 @@ from datetime import datetime
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Generator, Iterator
+from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
 
 from db.models_db import Base, DBResource, DBEvent, DBOwner, DBRiskVerdict, DBQuarantine, DBKnockCheck
 
+# Read .env here, before the first setting is used, so the API, the dashboard and the command line
+# all use the same database. Variables that are already set win over the file.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
 # Database URL from environment or local SQLite file
-DB_PATH = Path(__file__).resolve().parent.parent / "archaeologist.db"
+DB_PATH = PROJECT_ROOT / "archaeologist.db"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DB_PATH}")
 
 engine = create_engine(

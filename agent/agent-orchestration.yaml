@@ -17,6 +17,7 @@ system_prompt: |
   
   Always rely on tools. Never guess. Never delete without human confirmation and safe reversible quarantine.
 
+# Read-only tools. Cutting the network, stopping a server and undoing it need a signed-in person.
 tools:
   - name: get_readiness_report
     description: Check availability of audit signals (CloudTrail, VPC Flow Logs, Terraform, GitHub)
@@ -38,21 +39,10 @@ tools:
     description: Get deletion safety verdict and cost savings
     parameters:
       resource_id: string
-  - name: start_safe_quarantine
-    description: Start reversible quarantine with backup snapshot and watch window
-    parameters:
-      resource_id: string
-      approved_by: string
-      watch_period_days: integer
   - name: check_who_is_knocking
     description: Show who still tries to use a quarantined server, from its network logs
     parameters:
       resource_id: string
-  - name: rollback_quarantine
-    description: Restore quarantined resource to active state
-    parameters:
-      resource_id: string
-      reason: string
   - name: get_resource_audit_trail
     description: Retrieve audit logs and quarantine history
     parameters:

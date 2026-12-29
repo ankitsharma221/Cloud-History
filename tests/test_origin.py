@@ -4,14 +4,12 @@ import json
 from datetime import datetime, timezone
 
 import pytest
-from fastapi.testclient import TestClient
-
-from api.main import app
 from db.database import load_seed_data
 from engine.linker import LinkedResource, Linker
 from engine.models import ConfidenceLevel, Event, EventSource, OriginKind, Resource, ResourceType
 from engine.origin_detector import detect_origin
 from mcp_tools.tools import get_resource_origin, get_resource_owner
+from tests.helpers import signed_in_client
 
 ROLE_ARN = "arn:aws:sts::123456789012:assumed-role/runner/{}"
 MCP_AGENT = "Boto3/1.40 md/awslabs#mcp#aws-api-mcp-server#1.3.0 md/via/AWS-API-MCP MCPClient/some-client#2.1 cfg/ro#0"
@@ -94,11 +92,11 @@ def test_sample_data_shows_every_main_kind():
 
 
 def test_origin_is_available_in_the_api_and_the_agent_tools():
-    res = TestClient(app).get("/resources/i-0d4e5f6a7b8c9d0e1/origin")
+    res = signed_in_client().get("/resources/i-0d4e5f6a7b8c9d0e1/origin")
     assert res.status_code == 200
     assert (res.json()["kind"], res.json()["name"], res.json()["run_id"]) == ("ai_agent", "demo-coding-agent", "4812")
     assert get_resource_origin("i-0d4e5f6a7b8c9d0e1")["kind"] == OriginKind.AI_AGENT
-    assert TestClient(app).get("/resources/i-nope/origin").status_code == 404
+    assert signed_in_client().get("/resources/i-nope/origin").status_code == 404
 
 
 # ── Owner corrections count everywhere ───────────────────────────────────────
@@ -106,7 +104,7 @@ def test_origin_is_available_in_the_api_and_the_agent_tools():
 @pytest.fixture
 def client():
     load_seed_data(force_reload=True)
-    yield TestClient(app)
+    yield signed_in_client()
     load_seed_data(force_reload=True)
 
 

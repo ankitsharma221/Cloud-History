@@ -1,10 +1,9 @@
 """Integration tests for all FastAPI REST API endpoints."""
 
 import pytest
-from fastapi.testclient import TestClient
-from api.main import app
+from tests.helpers import signed_in_client
 
-client = TestClient(app)
+client = signed_in_client()
 
 
 def test_health_endpoint():
@@ -76,7 +75,7 @@ def test_quarantine_and_rollback_workflow():
     # 1. Start quarantine
     q_res = client.post(
         f"/resources/{target_id}/quarantine",
-        json={"approved_by": "qa-sre@company.com", "watch_period_days": 7}
+        json={"watch_period_days": 7}
     )
     assert q_res.status_code == 200
     q_data = q_res.json()
