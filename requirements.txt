@@ -17,7 +17,9 @@ fastapi==0.110.0
 uvicorn==0.29.0
 
 # ── MCP tool layer ───────────────────────────────────────────
-mcp==1.0.0
+# Not installed for now: mcp_tools/ holds plain Python functions and nothing imports this package.
+# mcp 1.0.0 needs pydantic 2.8 or newer, which conflicts with the pydantic version pinned above.
+# mcp==1.0.0
 
 # ── Terraform HCL parsing ────────────────────────────────────
 python-hcl2==4.3.2
@@ -30,6 +32,7 @@ networkx==3.3
 
 # ── UI (demo) ────────────────────────────────────────────────
 streamlit==1.33.0
+pyarrow<18  # newer versions need NumPy 2, which streamlit 1.33 does not support
 
 # ── Testing ──────────────────────────────────────────────────
 pytest==8.1.0
