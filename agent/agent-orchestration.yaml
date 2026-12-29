@@ -26,6 +26,10 @@ tools:
     description: Get chronological history and story for a resource
     parameters:
       resource_id: string
+  - name: get_resource_origin
+    description: Say whether a person, a pipeline or an AI agent created a resource, with evidence
+    parameters:
+      resource_id: string
   - name: get_resource_owner
     description: Find responsible owner with confidence level
     parameters:

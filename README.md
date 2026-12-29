@@ -7,7 +7,7 @@
 ## What It Does
 
 Answers 3 questions about any AWS cloud resource:
-1. **Why does it exist?** — Full history timeline from creation to today.
+1. **Why does it exist?** — Full history timeline from creation to today, and whether a person, a pipeline or an AI agent created it.
 2. **Who owns it?** — Current owner with confidence level.
 3. **Is it safe to delete?** — Rule-based verdict with evidence. Never auto-deletes.
 
@@ -22,6 +22,7 @@ cloud-resource-archaeologist/
 │   ├── models.py              ← Data shapes
 │   ├── linker.py              ← Joins all sources
 │   ├── timeline_builder.py    ← Builds history
+│   ├── origin_detector.py     ← Person, pipeline or AI agent?
 │   ├── owner_resolver.py      ← Finds owner
 │   ├── risk_engine.py         ← Risk verdict
 │   ├── readiness_checker.py   ← Signal availability
@@ -90,7 +91,7 @@ to name a default owner; without it, resources with no known owner go to the rev
 A resource is only rated `LOW_RISK` with proof that it has been unused over time: a volume unattached
 for 30+ days, no traffic for 21+ days, or 7+ days of near-zero CPU. Otherwise the verdict is `BLOCKED`.
 
-The 5 fake resources included:
+The main fake resources included:
 | Name | Type | Story |
 |---|---|---|
 | payment-api-prod | EC2 | Active, owned, Terraform-managed |
@@ -98,6 +99,36 @@ The 5 fake resources included:
 | vol-orphaned-001 | EBS | Unattached, no activity |
 | dev-test-instance | EC2 | Manual creation, unknown owner |
 | sg-legacy-open | Security Group | Wide-open ports, 3 years old |
+| agent-load-test | EC2 | Created by an AI agent, idle 35 days |
+
+---
+
+## Who Created It: Person, Pipeline or AI Agent
+
+The answer always comes from a mark in the CloudTrail record of the creation event:
+
+| Mark in CloudTrail | Answer | Confidence |
+|---|---|---|
+| Source identity `agent=<name>,run=<id>` (see below) | AI agent, with its name and run | HIGH |
+| Call made by `aws-mcp.amazonaws.com` (the managed AWS MCP Server) | AI agent | HIGH |
+| Role session name `agent=<name>,run=<id>` | AI agent, with its name and run | MEDIUM |
+| User agent of an open-source AWS MCP server (`md/awslabs#mcp#...`) | AI agent, with the client name if it was sent | MEDIUM |
+| Call made by CloudFormation / user agent reports Terraform | Pipeline | HIGH / MEDIUM |
+| AWS console session | Person | HIGH |
+| None of these | **Unknown** | LOW |
+
+An AI agent that uses ordinary access keys looks exactly like a person, so a call with no mark is
+reported as unknown and never as a person. CloudTrail event history goes back 90 days; older
+resources are also unknown unless they are managed in Terraform.
+
+### Mark your own agents
+
+Give each agent run a source identity when it assumes its role. AWS keeps it for the whole session
+and it cannot be changed during the session. The role's trust policy must allow `sts:SetSourceIdentity`.
+
+```bash
+aws sts assume-role --role-arn <agent-role-arn> --role-session-name release-bot --source-identity "agent=release-bot,run=4812"
+```
 
 ---
 

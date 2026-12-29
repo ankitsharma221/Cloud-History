@@ -5,11 +5,13 @@ from typing import Any, Dict, List, Optional
 from engine.linker import Linker
 from engine.live_mode import is_live_mode
 from engine.timeline_builder import TimelineBuilder
+from engine.origin_detector import detect_origin
 from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
 from engine.readiness_checker import ReadinessChecker
 from db.database import SessionLocal, init_db, load_seed_data
 from db.models_db import DBResource, DBQuarantine
+from db.owner_records import confirmed_owner
 
 # Ensure DB is ready. Sample data is only for sandbox mode.
 init_db()
@@ -98,6 +100,20 @@ def get_resource_provenance(resource_id: str) -> Dict[str, Any]:
     }
 
 
+def get_resource_origin(resource_id: str) -> Dict[str, Any]:
+    """Say whether a person, a pipeline or an AI agent created a resource, with the evidence.
+
+    "unknown" means the audit record holds no mark. Report it as unknown and do not guess.
+
+    Args:
+        resource_id: AWS resource identifier
+    """
+    linked = _linker.get_linked_resource_by_id(resource_id)
+    if not linked:
+        return {"error": f"Resource '{resource_id}' not found in inventory."}
+    return detect_origin(linked).model_dump()
+
+
 def get_resource_owner(resource_id: str) -> Dict[str, Any]:
     """Identify the current responsible team or owner using a 5-step fallback chain with confidence rating.
 
@@ -108,7 +124,11 @@ def get_resource_owner(resource_id: str) -> Dict[str, Any]:
     if not linked:
         return {"error": f"Resource '{resource_id}' not found in inventory."}
 
-    owner = _owner_resolver.resolve_owner(linked)
+    db = SessionLocal()
+    try:
+        owner = confirmed_owner(db, resource_id) or _owner_resolver.resolve_owner(linked)
+    finally:
+        db.close()
     return owner.model_dump()
 
 

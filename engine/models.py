@@ -79,6 +79,16 @@ class OwnerSource(str, Enum):
     ACCOUNT_OWNER = "account_owner"
     CREATOR = "creator"
     REVIEW_QUEUE = "review_queue"
+    HUMAN_CONFIRMED = "human_confirmed"
+
+
+class OriginKind(str, Enum):
+    """What kind of actor created a resource."""
+    PERSON = "person"
+    PIPELINE = "pipeline"
+    AI_AGENT = "ai_agent"
+    AWS_SERVICE = "aws_service"
+    UNKNOWN = "unknown"
 
 
 class Resource(BaseModel):
@@ -117,6 +127,18 @@ class Owner(BaseModel):
     confidence: ConfidenceLevel = Field(..., description="Confidence rating based on evidence")
     source: OwnerSource = Field(..., description="Which step in fallback resolved the owner")
     explanation: str = Field(..., description="Explanation of why this owner was identified")
+
+
+class Origin(BaseModel):
+    """What created a resource, and the evidence for it."""
+    resource_id: str = Field(..., description="Resource ID")
+    kind: OriginKind = Field(..., description="Person, pipeline, AI agent, AWS service or unknown")
+    name: Optional[str] = Field(None, description="Name of the agent, tool or person, if recorded")
+    run_id: Optional[str] = Field(None, description="Agent run that created it, if the team tagged it")
+    access_used: Optional[str] = Field(None, description="Identity whose access was used for the call")
+    confidence: ConfidenceLevel = Field(..., description="Confidence rating based on evidence")
+    explanation: str = Field(..., description="Plain-English reason for the answer")
+    evidence: List[str] = Field(default_factory=list, description="Marks found in the audit record")
 
 
 class RiskVerdict(BaseModel):

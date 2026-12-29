@@ -67,7 +67,8 @@
     "metadata": {
       "eventName": "RunInstances",
       "sourceIp": "203.0.113.50",
-      "isManual": true
+      "isManual": true,
+      "sessionCredentialFromConsole": "true"
     }
   },
   {
@@ -104,7 +105,8 @@
     "description": "EC2 dev test instance created manually via AWS Web Console",
     "metadata": {
       "eventName": "RunInstances",
-      "isManual": true
+      "isManual": true,
+      "sessionCredentialFromConsole": "true"
     }
   },
   {
@@ -129,6 +131,26 @@
     "description": "Security group created with open ingress by Root administrator",
     "metadata": {
       "eventName": "CreateSecurityGroup"
+    }
+  },
+  {
+    "id": "evt-011",
+    "resource_id": "i-0d4e5f6a7b8c9d0e1",
+    "timestamp": "2024-10-02T03:12:00Z",
+    "event_type": "CREATED",
+    "actor": "arn:aws:iam::123456789012:role/ai-agent-runner",
+    "source": "cloudtrail",
+    "description": "EC2 instance launched by an AI coding agent for a load test",
+    "metadata": {
+      "eventName": "RunInstances",
+      "userAgent": "Boto3/1.34.0 md/awslabs#mcp#aws-api-mcp-server#1.0.0 MCPClient/demo-coding-agent#1.0",
+      "userIdentity": {
+        "type": "AssumedRole",
+        "arn": "arn:aws:sts::123456789012:assumed-role/ai-agent-runner/session-1",
+        "sessionContext": {
+          "sourceIdentity": "agent=demo-coding-agent,run=4812"
+        }
+      }
     }
   }
 ]

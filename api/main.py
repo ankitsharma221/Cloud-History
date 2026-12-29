@@ -10,9 +10,11 @@ from sqlalchemy.orm import Session
 
 from db.database import get_db, init_db, load_seed_data
 from db.models_db import DBResource, DBEvent, DBOwner, DBRiskVerdict, DBQuarantine
+from db.owner_records import confirmed_owner
 from engine.models import (
     Resource,
     Timeline,
+    Origin,
     Owner,
     RiskLevel,
     RiskVerdict,
@@ -25,6 +27,7 @@ from engine.live_mode import LiveDataError, is_live_mode
 from engine.quarantine_executor import QuarantineExecutor, QuarantineError
 from engine.linker import Linker
 from engine.timeline_builder import TimelineBuilder
+from engine.origin_detector import detect_origin
 from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
 from engine.readiness_checker import ReadinessChecker
@@ -254,23 +257,23 @@ def get_resource_provenance(resource_id: str):
     }
 
 
+@app.get("/resources/{resource_id}/origin", response_model=Origin, tags=["Provenance"])
+def get_resource_origin(resource_id: str):
+    """Say whether a person, a pipeline or an AI agent created the resource, with evidence."""
+    linked = linker.get_linked_resource_by_id(resource_id)
+    if not linked:
+        raise HTTPException(status_code=404, detail=f"Resource '{resource_id}' not found")
+    return detect_origin(linked)
+
+
 # ── Ownership & Ground Truth ──────────────────────────────────────────────────
 
 @app.get("/resources/{resource_id}/owner", response_model=Owner, tags=["Ownership"])
 def get_resource_owner(resource_id: str, db: Session = Depends(get_db)):
     """Resolve resource owner using the 5-step fallback chain."""
-    # Check if ground truth was already stored in DB
-    existing_owner = db.query(DBOwner).filter(DBOwner.resource_id == resource_id).first()
-    if existing_owner and existing_owner.confirmed_by_user and existing_owner.user_correction:
-        return Owner(
-            resource_id=resource_id,
-            name=existing_owner.user_correction,
-            team=existing_owner.team,
-            email=existing_owner.email,
-            confidence="HIGH",
-            source="owner_tag",
-            explanation="Ground truth verified and confirmed by human administrator"
-        )
+    confirmed = confirmed_owner(db, resource_id)
+    if confirmed:
+        return confirmed
 
     linked = linker.get_linked_resource_by_id(resource_id)
     if not linked:

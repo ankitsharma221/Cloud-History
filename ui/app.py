@@ -24,12 +24,14 @@ from engine.collectors.terraform_collector import TerraformCollector
 from engine.linker import Linker
 from engine.live_mode import LiveDataError
 from engine.timeline_builder import TimelineBuilder
+from engine.origin_detector import detect_origin
 from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
 from engine.readiness_checker import ReadinessChecker
 from db.database import SessionLocal, init_db, load_seed_data
 from db.models_db import DBResource, DBOwner, DBQuarantine, DBEvent
-from engine.models import RiskLevel, ConfidenceLevel
+from db.owner_records import confirmed_owners
+from engine.models import RiskLevel, ConfidenceLevel, OriginKind
 
 import os
 from dotenv import load_dotenv
@@ -67,6 +69,15 @@ linker = Linker()
 timeline_builder = TimelineBuilder()
 owner_resolver = OwnerResolver()
 risk_engine = RiskEngine()
+
+ORIGIN_LABELS = {
+    OriginKind.PERSON: "👤 Person",
+    OriginKind.PIPELINE: "⚙️ Pipeline",
+    OriginKind.AI_AGENT: "🤖 AI agent",
+    OriginKind.AWS_SERVICE: "☁️ AWS service",
+    OriginKind.UNKNOWN: "❔ Unknown",
+}
+
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 
 st.sidebar.title("🔍 Resource Archaeologist")
@@ -109,6 +120,7 @@ st.sidebar.divider()
 st.sidebar.markdown("### ⚙️ Filters")
 selected_type = st.sidebar.selectbox("Resource Type", ["All", "ec2_instance", "ebs_volume", "security_group"])
 selected_risk = st.sidebar.selectbox("Risk Level", ["All", "LOW_RISK", "MEDIUM_RISK", "HIGH_RISK", "BLOCKED"])
+selected_origin = st.sidebar.selectbox("Created By", ["All", *ORIGIN_LABELS.values()])
 
 # ── Header & High-Level Metrics ──────────────────────────────────────────────
 
@@ -130,6 +142,12 @@ if not is_live_aws:
     st.info("🧪 **Sample data.** These resources are not real.")
 resources_data = []
 
+owner_db = SessionLocal()
+try:
+    owners_by_human = confirmed_owners(owner_db)
+finally:
+    owner_db.close()
+
 total_cost = 0.0
 potential_savings = 0.0
 
@@ -137,8 +155,9 @@ st.sidebar.markdown(f"**Active Environment:** `{f'Live AWS ({aws_region})' if is
 
 for rid, lr in linked_all.items():
     res = lr.resource
-    owner = owner_resolver.resolve_owner(lr)
+    owner = owners_by_human.get(rid) or owner_resolver.resolve_owner(lr)
     verdict = risk_engine.evaluate_risk(lr)
+    origin = detect_origin(lr)
 
     total_cost += res.cost_per_month
     if verdict.risk_level in [RiskLevel.LOW_RISK, RiskLevel.MEDIUM_RISK]:
@@ -150,6 +169,8 @@ for rid, lr in linked_all.items():
         "type": res.resource_type.value,
         "state": res.state.value,
         "cost_per_month": res.cost_per_month,
+        "origin": origin,
+        "created_by": ORIGIN_LABELS[origin.kind],
         "owner": owner.name,
         "owner_confidence": owner.confidence.value,
         "risk_level": verdict.risk_level.value,
@@ -173,6 +194,8 @@ if selected_type != "All":
     filtered = [r for r in filtered if r["type"] == selected_type]
 if selected_risk != "All":
     filtered = [r for r in filtered if r["risk_level"] == selected_risk]
+if selected_origin != "All":
+    filtered = [r for r in filtered if r["created_by"] == selected_origin]
 
 # ── Resource Explorer ────────────────────────────────────────────────────────
 
@@ -185,6 +208,7 @@ df_display = pd.DataFrame([
         "Type": r["type"],
         "State": r["state"],
         "Cost / mo": f"${r['cost_per_month']:.2f}",
+        "Created By": r["created_by"],
         "Owner": r["owner"],
         "Confidence": r["owner_confidence"],
         "Risk Verdict": r["risk_level"],
@@ -215,8 +239,9 @@ res = lr.resource
 # Build timeline, owner, verdict
 timeline = timeline_builder.build_timeline(lr)
 story = timeline_builder.format_story_summary(timeline)
-owner = owner_resolver.resolve_owner(lr)
+owner = owners_by_human.get(res.id) or owner_resolver.resolve_owner(lr)
 verdict = risk_engine.evaluate_risk(lr)
+origin = selected_item["origin"]
 
 # Tabs
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
@@ -241,6 +266,20 @@ with tab1:
     with col_meta3:
         st.write(f"**Evidence Coverage:** `{lr.evidence_coverage_ratio:.1%} ({len(lr.clues_found)}/6 clues)`")
         st.write(f"**Current State:** `{res.state.value}`")
+
+    st.markdown("##### 🧬 Who or What Created It")
+    st.markdown(f"**{ORIGIN_LABELS[origin.kind]}** — {origin.explanation}")
+    origin_facts = [
+        ("Name", origin.name),
+        ("Agent run", origin.run_id),
+        ("Access used", origin.access_used),
+        ("Confidence", origin.confidence.value),
+    ]
+    for label, value in origin_facts:
+        if value:
+            st.markdown(f"- **{label}:** `{value}`")
+    for mark in origin.evidence:
+        st.markdown(f"- **Evidence:** {mark}")
 
     st.markdown("##### 🔍 Clue Discovery")
     c_found, c_miss = st.columns(2)
@@ -268,9 +307,14 @@ with tab2:
     st.markdown(f"#### Ownership Attribution for `{res.id}`")
 
     conf_badge_class = "badge-high" if owner.confidence == ConfidenceLevel.HIGH else ("badge-med" if owner.confidence == ConfidenceLevel.MEDIUM else "badge-low")
-    st.markdown(f"**Attributed Owner:** ### {owner.name} <span class='{conf_badge_class}'>{owner.confidence.value} CONFIDENCE</span>", unsafe_allow_html=True)
+    st.markdown(f"**Attributed Owner:** {owner.name} <span class='{conf_badge_class}'>{owner.confidence.value} CONFIDENCE</span>", unsafe_allow_html=True)
     st.write(f"**Source Step:** `{owner.source.value}`")
     st.write(f"**Reasoning:** {owner.explanation}")
+
+    # Kept in session state because st.rerun() would otherwise erase the message.
+    owner_saved = st.session_state.pop("owner_saved", None)
+    if owner_saved and owner_saved["resource_id"] == res.id:
+        st.success(owner_saved["message"])
 
     st.divider()
     st.markdown("##### ✍️ Ground-Truth Confirmation / Correction")
@@ -295,7 +339,10 @@ with tab2:
                     db.add(db_owner)
                 db_owner.confirmed_by_user = True
                 db.commit()
-                st.success("Ownership confirmed and stored as ground truth!")
+                st.session_state["owner_saved"] = {
+                    "resource_id": res.id, "message": f"Owner confirmed: {owner.name}",
+                }
+                st.rerun()
             finally:
                 db.close()
 
@@ -318,7 +365,10 @@ with tab2:
                     db_owner.confirmed_by_user = True
                     db_owner.user_correction = new_owner_input.strip()
                     db.commit()
-                    st.success(f"Owner updated to '{new_owner_input.strip()}'!")
+                    st.session_state["owner_saved"] = {
+                        "resource_id": res.id, "message": f"Owner changed to: {new_owner_input.strip()}",
+                    }
+                    st.rerun()
                 finally:
                     db.close()
             else:
