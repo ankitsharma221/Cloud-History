@@ -1,0 +1,20 @@
+{
+  "sources": {
+    "10.0.1.10": {"name": "Load balancer alb-payment-prod", "group_ids": ["sg-alb-payment-prod"]},
+    "10.0.7.31": {"name": "nightly-report-runner (i-0e5f6a7b8c9d0e1f2)", "group_ids": ["sg-05e6f789d4f5a6b7c"]}
+  },
+  "traffic": {
+    "i-0a1b2c3d4e5f67890": [
+      {"src": "10.0.1.10", "src_port": 41022, "dst_port": 443, "first_hour": 0, "every_hours": 1}
+    ],
+    "i-0b2c3d4e5f6a7b8c9": [
+      {"src": "10.0.7.31", "src_port": 50514, "dst_port": 22, "first_hour": 6, "every_hours": 24},
+      {"src": "203.0.113.50", "src_port": 55120, "dst_port": 23, "first_hour": 2, "every_hours": 9},
+      {"dst": "198.51.100.20", "src_port": 48110, "dst_port": 443, "first_hour": 3, "every_hours": 12}
+    ],
+    "i-0d4e5f6a7b8c9d0e1": [
+      {"src": "203.0.113.50", "src_port": 55121, "dst_port": 23, "first_hour": 2, "every_hours": 9},
+      {"src": "203.0.113.77", "src_port": 40233, "dst_port": 8080, "first_hour": 5, "every_hours": 31}
+    ]
+  }
+}

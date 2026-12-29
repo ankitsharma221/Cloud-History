@@ -170,6 +170,41 @@ class ReadinessReport(BaseModel):
     summary: str = Field(..., description="Plain-English summary of signal readiness")
 
 
+class KnockStatus(str, Enum):
+    """Whether anyone still needs a server whose network was cut."""
+    KNOCKS_FOUND = "knocks_found"
+    WATCHING = "watching"
+    QUIET = "quiet"
+    UNKNOWN = "unknown"
+
+
+class Knock(BaseModel):
+    """One address and service seen in the network logs after the server was isolated."""
+    address: str = Field(..., description="Network address at the other end")
+    name: str = Field(..., description="What the address belongs to, if AWS knows it")
+    internal: bool = Field(..., description="True for a private network, False for the internet")
+    service: str = Field(..., description="Service it tried to reach, e.g. HTTPS (port 443)")
+    times_seen: int = Field(..., description="Number of log records")
+    first_seen: datetime
+    last_seen: datetime
+    still_connected: bool = Field(False, description="The connection was open before isolation and still works")
+
+
+class KnockReport(BaseModel):
+    """Answer to "who is knocking?" for one quarantined server."""
+    resource_id: str
+    status: KnockStatus
+    explanation: str = Field(..., description="Plain-English answer")
+    visitors: List[Knock] = Field(default_factory=list, description="Tried to use the server; its old rules allowed them")
+    calls_out: List[Knock] = Field(default_factory=list, description="Services the server itself tried to reach")
+    ignored_attempts: int = Field(0, description="Attempts the old rules refused as well, e.g. internet scans")
+    log_coverage: Optional[float] = Field(None, description="Share of the watched hours that have log records")
+    watched_from: Optional[datetime] = Field(None, description="When the network was cut")
+    checked_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    notes: List[str] = Field(default_factory=list, description="Limits the reader should know about")
+    simulated: bool = Field(False, description="True when the traffic is sample data")
+
+
 class QuarantineRecord(BaseModel):
     """Audit record for safe, reversible decommissioning."""
     id: str = Field(..., description="Unique quarantine workflow ID")

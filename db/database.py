@@ -9,7 +9,7 @@ from typing import Generator, Iterator
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
 
-from db.models_db import Base, DBResource, DBEvent, DBOwner, DBRiskVerdict, DBQuarantine
+from db.models_db import Base, DBResource, DBEvent, DBOwner, DBRiskVerdict, DBQuarantine, DBKnockCheck
 
 # Database URL from environment or local SQLite file
 DB_PATH = Path(__file__).resolve().parent.parent / "archaeologist.db"
@@ -68,6 +68,7 @@ def load_seed_data(session: Session = None, force_reload: bool = False):
             return
 
         if force_reload:
+            session.query(DBKnockCheck).delete()
             session.query(DBQuarantine).delete()
             session.query(DBRiskVerdict).delete()
             session.query(DBOwner).delete()

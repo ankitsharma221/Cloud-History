@@ -29,9 +29,10 @@ from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
 from engine.readiness_checker import ReadinessChecker
 from db.database import SessionLocal, init_db, load_seed_data
-from db.models_db import DBResource, DBOwner, DBQuarantine, DBEvent
+from db.models_db import DBResource, DBKnockCheck, DBOwner, DBQuarantine, DBEvent
 from db.owner_records import confirmed_owners
-from engine.models import RiskLevel, ConfidenceLevel, OriginKind
+from engine.collectors.flow_log_collector import FlowLogCollector
+from engine.models import KnockReport, KnockStatus, RiskLevel, ConfidenceLevel, OriginKind, ResourceType
 
 import os
 from dotenv import load_dotenv
@@ -77,6 +78,93 @@ ORIGIN_LABELS = {
     OriginKind.AWS_SERVICE: "☁️ AWS service",
     OriginKind.UNKNOWN: "❔ Unknown",
 }
+
+
+def show_knocks(title, knocks, address_label):
+    """List the network addresses seen in a knocking check."""
+    if not knocks:
+        return
+    st.markdown(f"**{title}**")
+    st.dataframe(
+        pd.DataFrame([{
+            address_label: k.name,
+            "Address": k.address,
+            "Service": k.service,
+            "Times Seen": k.times_seen,
+            "Last Seen (UTC)": k.last_seen.strftime("%d %b %Y, %H:%M"),
+            "Still Connected": "Yes" if k.still_connected else "No",
+        } for k in knocks]),
+        use_container_width=True, hide_index=True,
+    )
+
+
+def show_knock_steps(resource_id, quarantine, db, can_act):
+    """Steps 2 and 3 for a server whose network was cut: see who is knocking, then stop it."""
+    from mcp_tools.tools import check_who_is_knocking, stop_quarantined_server
+
+    is_stopped = quarantine.server_is_stopped
+    st.markdown("##### 🚪 2. Who Is Knocking?")
+    st.caption("The network logs show who still tries to use this server while its network is cut." if not is_stopped
+               else "This server is stopped, so new knocks can no longer be seen.")
+    if st.button("🚪 Check Who Is Knocking", disabled=is_stopped or not can_act, key="knock_check"):
+        with st.spinner("Reading the network logs..."):
+            result = check_who_is_knocking(resource_id)
+        if "detail" in result:
+            st.error(f"Could not check: {result['detail']}")
+        db.expire_all()
+
+    saved = (
+        db.query(DBKnockCheck).filter(DBKnockCheck.quarantine_id == quarantine.id)
+        .order_by(DBKnockCheck.id.desc()).first()
+    )
+    report = KnockReport.model_validate_json(saved.report_json) if saved else None
+    if report is None:
+        st.info("This server was not checked." if is_stopped else "Not checked yet.")
+    else:
+        if report.simulated:
+            st.info("🧪 **Sample traffic,** shown as if the network had been cut one watch period ago.")
+        show, icon, label = {
+            KnockStatus.KNOCKS_FOUND: (st.error, "🚨", "Someone is knocking."),
+            KnockStatus.WATCHING: (st.info, "👀", "Still watching."),
+            KnockStatus.QUIET: (st.success, "✅", "Quiet."),
+            KnockStatus.UNKNOWN: (st.warning, "❔", "Unknown."),
+        }[report.status]
+        show(f"{icon} **{label}** {report.explanation}")
+        show_knocks("Who tried to use this server", report.visitors, "Who")
+        show_knocks("What this server tried to reach", report.calls_out, "Where")
+        facts = [f"Checked {report.checked_at.strftime('%d %b %Y, %H:%M')} UTC"]
+        if report.log_coverage is not None:
+            facts.append(f"network logs cover {report.log_coverage:.0%} of the time")
+        if report.ignored_attempts:
+            facts.append(f"{report.ignored_attempts} attempts ignored because the old firewall rules blocked them too")
+        st.caption(" · ".join(facts))
+        for note in report.notes:
+            st.markdown(f"- {note}")
+
+    st.markdown("##### ⏹️ 3. Stop the Server")
+    if is_stopped:
+        st.success("This server is stopped. You can still roll it back.")
+        return
+    st.caption("The server is billed until it is stopped. A new check runs first.")
+    stop_approver = st.text_input("Approver for stopping (name or email):", key="stop_approver")
+    accepted = True
+    if report is None or report.status != KnockStatus.QUIET:
+        accepted = st.checkbox(
+            "The check is not quiet. I still want to stop this server and I accept the risk.",
+            key=f"acknowledge_knocks_{resource_id}",
+        )
+    ready = can_act and report is not None and accepted and len(stop_approver.strip()) >= 3
+    if not ready:
+        st.caption("🔒 The button unlocks after a check, with an approver named and any box above checked.")
+    if st.button("⏹️ Stop Server", disabled=not ready, key="stop_server"):
+        result = stop_quarantined_server(
+            resource_id, stop_approver.strip(), acknowledge_knocks=report.status != KnockStatus.QUIET
+        )
+        if "detail" in result:
+            st.error(result["detail"])
+        else:
+            st.rerun()
+
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 
@@ -411,7 +499,12 @@ with tab3:
 # ── Tab 4: Quarantine & Decommission ─────────────────────────────────────────
 with tab4:
     st.markdown(f"#### Reversible Decommissioning Workflow for `{res.id}`")
-    st.caption("Never delete blindly. Take snapshots, isolate, watch for 14 days, and roll back immediately if dependencies alert.")
+    is_server = res.resource_type == ResourceType.EC2_INSTANCE
+    if is_server:
+        st.caption("Never delete blindly. Back up the server and cut its network, see who is still knocking, and only then stop it. "
+                   "You can undo everything at any time.")
+    else:
+        st.caption("Never delete blindly. Take a snapshot, watch, and roll back at any time.")
 
     db = SessionLocal()
     try:
@@ -425,10 +518,11 @@ with tab4:
         has_active_quar = bool(active_quar and active_quar.status in ("watching", "quarantined"))
 
         with col_q1:
-            st.markdown("##### 🚀 1. Approval Gate & Quarantine")
+            st.markdown("##### ✂️ 1. Approve and Cut the Network" if is_server else "##### 🚀 1. Approval Gate & Quarantine")
 
             if server_is_live:
-                st.error("⚠️ **LIVE MODE:** quarantine will take a real snapshot, isolate and STOP the resource in AWS.")
+                st.error("⚠️ **LIVE MODE:** this takes a real snapshot in AWS" + (
+                    " and really cuts the server's network. Anyone using it will lose access." if is_server else "."))
             else:
                 st.info("🧪 **Simulation mode:** quarantine is only recorded. Nothing changes in AWS. "
                         "Set `APP_ENV=production` to enable real actions.")
@@ -455,6 +549,16 @@ with tab4:
                 st.info("This resource is already in quarantine. Roll it back before starting a new one.")
                 can_proceed = False
 
+            if is_server and can_proceed and server_is_live and is_live_aws:
+                try:
+                    knock_ready, knock_message = FlowLogCollector(res.region).check_ready(res.id)
+                except LiveDataError as e:
+                    knock_ready, knock_message = False, str(e)
+                if knock_ready:
+                    st.success(f"✅ {knock_message} You will be able to see who is knocking.")
+                else:
+                    st.warning(f"⚠️ {knock_message} Without them you cannot see who is knocking. The README shows how to turn them on.")
+
             approver = st.text_input("Approver (name or email):", value="", placeholder="e.g. lead-sre@company.com", key="approver_input")
             watch_days = st.slider("Observation Watch Window (days):", min_value=7, max_value=60, value=14)
 
@@ -462,13 +566,13 @@ with tab4:
             if needs_high_risk_ack:
                 high_risk_ack = st.checkbox(
                     f"The owner ({owner.name}) has explicitly approved quarantining this HIGH RISK resource.",
-                    key="high_risk_ack",
+                    key=f"high_risk_ack_{res.id}",  # Per resource, so a sign-off never carries over to another one
                     disabled=not can_proceed,
                 )
 
             signed_off = st.checkbox(
                 "I have reviewed the timeline, ownership and risk evidence and authorize this reversible quarantine.",
-                key="quarantine_signoff",
+                key=f"quarantine_signoff_{res.id}",
                 disabled=not can_proceed,
             )
 
@@ -476,7 +580,7 @@ with tab4:
             if not ready:
                 st.caption("🔒 The button unlocks when an approver is named and every sign-off box above is checked.")
 
-            if st.button("🛡️ Start Reversible Quarantine", type="primary", use_container_width=True, disabled=not ready):
+            if st.button("✂️ Back Up and Cut Network" if is_server else "🛡️ Start Reversible Quarantine", type="primary", use_container_width=True, disabled=not ready):
                 from mcp_tools.tools import start_safe_quarantine
                 res_q = start_safe_quarantine(res.id, approver.strip(), watch_days, acknowledge_high_risk=needs_high_risk_ack)
                 if "detail" in res_q:
@@ -486,8 +590,9 @@ with tab4:
                     st.rerun()
 
         with col_q2:
-            st.markdown("##### ⏪ 2. Emergency Rollback")
-            st.caption("Restores the original security groups and starts the instance again. Snapshots are kept.")
+            st.markdown("##### ⏪ Undo at Any Time")
+            st.caption("Restores the original network and starts the server again if it was stopped. Snapshots are kept."
+                       if is_server else "Ends the quarantine. The volume was never changed. Snapshots are kept.")
             rollback_reason = st.text_input("Rollback Reason:", placeholder="e.g. Dependent batch job reported connection refused")
 
             # The result is kept in session state because st.rerun() would otherwise erase the message.
@@ -515,6 +620,10 @@ with tab4:
                         st.rerun()
                 else:
                     st.warning("Please provide a rollback reason.")
+
+        if is_server and has_active_quar:
+            st.divider()
+            show_knock_steps(res.id, active_quar, db, can_act=not env_mismatch)
 
         st.divider()
         st.markdown("##### 📜 Audit Trail & Workflow Logs")
@@ -603,11 +712,11 @@ flowchart TD
         subgraph QuarantineWorkflow["4-Stage Safety Isolation"]
             Snapshot["Step 1: Automated Snapshot<br/><code>Create EBS/AMI Backup</code>"]:::safeStyle
             IsolateSG["Step 2: Network Isolation<br/><code>Attach quarantine-sg (Deny Ingress)</code>"]:::safeStyle
-            StopCompute["Step 3: Stop Instance<br/><code>EC2 Stopped (Billing Halts)</code>"]:::safeStyle
-            CanaryWatch["Step 4: 14-Day Canary Observation<br/><code>Watch for alarm spikes / errors</code>"]:::safeStyle
+            CanaryWatch["Step 3: Who Is Knocking?<br/><code>Server runs, network logs show who still needs it</code>"]:::safeStyle
+            StopCompute["Step 4: Stop Instance<br/><code>EC2 Stopped (Billing Halts)</code>"]:::safeStyle
         end
 
-        RollbackTrigger{"Any dependency break<br/>or alert during 14 days?"}:::checkStyle
+        RollbackTrigger{"Did anyone knock<br/>during the watch period?"}:::checkStyle
         EmergencyRollback["🚨 1-Click Rollback<br/><code>Instant state & network restore</code>"]:::decisionStyle
         FinalRetire["✅ Permanent Decommission<br/><code>Terminate resource (Retain snapshot)</code>"]:::safeStyle
     end
@@ -623,10 +732,10 @@ flowchart TD
     TBEngine & OREngine & REEngine --> VerdictCheck
     VerdictCheck -- "HIGH RISK / In Use" --> KeepActive
     VerdictCheck -- "LOW / MED RISK + Approved" --> Snapshot
-    Snapshot --> IsolateSG --> StopCompute --> CanaryWatch
+    Snapshot --> IsolateSG --> CanaryWatch
     CanaryWatch --> RollbackTrigger
     RollbackTrigger -- "Yes (Problem detected)" --> EmergencyRollback
-    RollbackTrigger -- "No (14 days silent)" --> FinalRetire
+    RollbackTrigger -- "No (quiet)" --> StopCompute --> FinalRetire
     EmergencyRollback --> KeepActive
 ```
         """)
@@ -788,18 +897,18 @@ stateDiagram-v2
     
     state QuarantineInitiated {
         [*] --> BackupCreated : Create Automated Snapshot
-        BackupCreated --> Isolated : Strip Ingress / Isolate Network
-        Isolated --> Stopped : Stop Compute (Cost Drops)
+        BackupCreated --> Isolated : Cut Network, Server Keeps Running
     }
 
     QuarantineInitiated --> ObservationWatch : Start 14-60 Day Watch Period
 
     state ObservationWatch {
-        Monitoring : Monitor Logs & Alarms
-        CheckDependencies : Verify No Connection Refused Errors
+        Knocking : Network Logs Show Who Still Tries To Connect
     }
 
-    ObservationWatch --> PermanentRetirement : 14 Days Pass With 0 Incidents
+    ObservationWatch --> Stopped : Quiet, Or Risk Accepted (Cost Drops)
+    Stopped --> PermanentRetirement : Final Human Decision
+    Stopped --> EmergencyRollback : Human Abort
     PermanentRetirement --> [*] : Final Delete (Snapshot Retained)
 
     ObservationWatch --> EmergencyRollback : Dependency Alert / Human Abort

@@ -154,6 +154,7 @@ def start_safe_quarantine(
 ) -> Dict[str, Any]:
     """Initiate reversible decommissioning: creates backup snapshot, isolates resource, and starts observation window.
 
+    A server keeps running so that check_who_is_knocking can show who still needs it.
     This is a HUMAN-ONLY action. It is used by the dashboard and API, and must not be given to an AI agent.
     The server refuses BLOCKED resources, and HIGH_RISK ones unless acknowledge_high_risk is set.
     A refusal comes back as {"detail": "..."} rather than raising.
@@ -175,6 +176,42 @@ def start_safe_quarantine(
             "watch_period_days": watch_period_days,
             "acknowledge_high_risk": acknowledge_high_risk,
         },
+    )
+    return response.json()
+
+
+def check_who_is_knocking(resource_id: str) -> Dict[str, Any]:
+    """Show who still tries to use a quarantined server, from its network logs. Changes nothing in AWS.
+
+    "unknown" and "watching" are not proof that the server is unused. Never report them as safe to stop.
+    A refusal comes back as {"detail": "..."} rather than raising.
+
+    Args:
+        resource_id: AWS resource identifier of a server in quarantine
+    """
+    from api.main import app
+    from fastapi.testclient import TestClient
+
+    return TestClient(app).post(f"/resources/{resource_id}/knock-check").json()
+
+
+def stop_quarantined_server(resource_id: str, approved_by: str, acknowledge_knocks: bool = False) -> Dict[str, Any]:
+    """Stop a server whose network was already cut, after a fresh knocking check.
+
+    This is a HUMAN-ONLY action, like start_safe_quarantine, and must not be given to an AI agent.
+    A refusal comes back as {"detail": "..."} rather than raising.
+
+    Args:
+        resource_id: AWS resource identifier of a server in quarantine
+        approved_by: Engineer email/name approving the stop
+        acknowledge_knocks: True only if a person accepts stopping it although the check is not quiet
+    """
+    from api.main import app
+    from fastapi.testclient import TestClient
+
+    response = TestClient(app).post(
+        f"/resources/{resource_id}/stop",
+        json={"approved_by": approved_by, "acknowledge_knocks": acknowledge_knocks},
     )
     return response.json()
 

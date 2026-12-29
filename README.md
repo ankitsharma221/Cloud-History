@@ -25,6 +25,8 @@ cloud-resource-archaeologist/
 │   ├── origin_detector.py     ← Person, pipeline or AI agent?
 │   ├── owner_resolver.py      ← Finds owner
 │   ├── risk_engine.py         ← Risk verdict
+│   ├── quarantine_executor.py ← Backup, cut network, stop, undo (the only file that changes AWS)
+│   ├── knock_check.py         ← Who still tries to use a server?
 │   ├── readiness_checker.py   ← Signal availability
 │   └── collectors/            ← One file per data source
 ├── db/                        ← Storage + seed data
@@ -129,6 +131,45 @@ and it cannot be changed during the session. The role's trust policy must allow 
 ```bash
 aws sts assume-role --role-arn <agent-role-arn> --role-session-name release-bot --source-identity "agent=release-bot,run=4812"
 ```
+
+---
+
+## Who Is Knocking: Test Before You Stop
+
+Retiring a server takes three steps, and each one can be undone:
+
+1. **Back up and cut the network.** The server gets snapshots and a security group that blocks everything.
+   It **keeps running and is still billed**.
+2. **Check who is knocking.** The network logs (VPC Flow Logs) show who still tries to reach it.
+3. **Stop it.** A new check runs first. Unless it is quiet, a person must accept the risk.
+
+| Result | Meaning |
+|---|---|
+| `knocks_found` | Someone still tried to use the server, or the server still tried to reach something in your network |
+| `watching` | No knocks so far, but the watch period is not over |
+| `quiet` | No knocks for the whole watch period, and the logs cover at least 90% of it |
+| `unknown` | The logs are off, incomplete, or the server is no longer cut off. Never treated as safe |
+
+An attempt counts only if the server's **old** firewall rules would have let it in, so most internet scans
+are ignored. Limits to know about:
+
+- Something that runs less often than the watch period, such as a yearly job, can still be missed.
+- An internet address can be a real user or a scanner. The logs cannot tell which.
+- Calls from the server to the internet are shown as a note and do not change the result.
+- Connections that were already open can keep working after the network is cut. They count as knocks.
+- Only servers (EC2) have this check. New results need someone to run the check; there are no alerts yet.
+
+### Turn on the network logs
+
+Do this **before** cutting the network. It needs a role that lets VPC Flow Logs write to CloudWatch Logs,
+and AWS charges for the logs. Keep the log group for longer than the watch period.
+
+```bash
+aws ec2 create-flow-logs --resource-type VPC --resource-ids <vpc-id> --traffic-type ALL --log-group-name <log-group> --deliver-logs-permission-arn <role-arn>
+```
+
+The check itself only reads. It needs `ec2:DescribeInstances`, `ec2:DescribeSecurityGroups`,
+`ec2:DescribeFlowLogs`, `ec2:DescribeNetworkInterfaces` and `logs:FilterLogEvents`.
 
 ---
 

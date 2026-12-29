@@ -1,5 +1,6 @@
 """FastAPI Application exposing Cloud Resource Archaeologist REST endpoints."""
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -9,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from db.database import get_db, init_db, load_seed_data
-from db.models_db import DBResource, DBEvent, DBOwner, DBRiskVerdict, DBQuarantine
+from db.models_db import DBResource, DBEvent, DBKnockCheck, DBOwner, DBRiskVerdict, DBQuarantine
 from db.owner_records import confirmed_owner
 from engine.models import (
     Resource,
@@ -19,12 +20,16 @@ from engine.models import (
     RiskLevel,
     RiskVerdict,
     ReadinessReport,
+    KnockReport,
+    KnockStatus,
     QuarantineRecord,
     QuarantineStatus,
     ResourceState,
+    ResourceType,
 )
+from engine.knock_runner import check_live_server, check_sample_server
 from engine.live_mode import LiveDataError, is_live_mode
-from engine.quarantine_executor import QuarantineExecutor, QuarantineError
+from engine.quarantine_executor import RUNNING_STATES, QuarantineExecutor, QuarantineError
 from engine.linker import Linker
 from engine.timeline_builder import TimelineBuilder
 from engine.origin_detector import detect_origin
@@ -157,6 +162,15 @@ def _ensure_db_resource(linked, db: Session) -> DBResource:
     db.add(db_res)
     db.flush()
     return db_res
+
+
+class StopRequest(BaseModel):
+    """Request to stop a server whose network was already cut."""
+    approved_by: str = Field(..., min_length=3, description="Name or email of the approving engineer")
+    acknowledge_knocks: bool = Field(
+        False,
+        description="Must be true to stop a server when the knocking check is not quiet.",
+    )
 
 
 class RollbackRequest(BaseModel):
@@ -362,8 +376,10 @@ def start_quarantine(
 ):
     """Start reversible quarantine: create backup snapshot, isolate resource, and start watch period.
 
+    A server keeps running, so the knocking check can show who still needs it. Stopping it is a
+    separate step (see stop_quarantined_server).
     The server re-checks the risk verdict itself before doing anything (see check_quarantine_gate).
-    In live mode (APP_ENV=production) the snapshot, isolation and stop are real AWS actions.
+    In live mode (APP_ENV=production) the snapshot and isolation are real AWS actions.
     In any other mode it is a recorded simulation, and the response says so.
     """
     linked, verdict = check_quarantine_gate(resource_id, payload, db)
@@ -374,6 +390,7 @@ def start_quarantine(
     watch_until = now + timedelta(days=payload.watch_period_days)
 
     live = _is_live_mode()
+    is_server = linked.resource.resource_type == ResourceType.EC2_INSTANCE
     logs = [
         f"[{now.isoformat()}] Quarantine initiated by {payload.approved_by}",
         f"[{now.isoformat()}] Gate passed: verdict {verdict.risk_level.value}"
@@ -429,10 +446,124 @@ def start_quarantine(
         "watch_until": watch_until.isoformat(),
         "monthly_savings_pending": db_res.cost_per_month,
         "message": (
-            f"Resource {resource_id} isolated in AWS and placed under observation. Fully reversible."
+            f"Resource {resource_id} backed up in AWS and placed under observation. Fully reversible."
+            + (" Its network is cut but it is still running and still billed until you stop it." if is_server else "")
             if live
             else f"SIMULATION: {resource_id} recorded as quarantined. No AWS changes were made."
         ),
+    }
+
+
+def _utc(value: datetime) -> datetime:
+    """SQLite returns times without a time zone. They are always stored as UTC."""
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _active_quarantine(resource_id: str, db: Session) -> DBQuarantine:
+    latest = (
+        db.query(DBQuarantine)
+        .filter(DBQuarantine.resource_id == resource_id)
+        .order_by(DBQuarantine.initiated_at.desc())
+        .first()
+    )
+    if not latest or latest.status not in ("watching", "quarantined"):
+        raise HTTPException(status_code=400, detail=f"No active quarantine found for {resource_id}")
+    return latest
+
+
+def _quarantined_running_server(resource_id: str, db: Session):
+    """The DB rows of a quarantined server that this tool has not stopped yet."""
+    db_res = db.query(DBResource).filter(DBResource.id == resource_id).first()
+    if not db_res:
+        raise HTTPException(status_code=404, detail=f"Resource '{resource_id}' not found")
+    if db_res.resource_type != ResourceType.EC2_INSTANCE.value:
+        raise HTTPException(status_code=400, detail="Only servers have a network to watch and can be stopped.")
+    quarantine = _active_quarantine(resource_id, db)
+    if quarantine.status == "quarantined":
+        raise HTTPException(status_code=400, detail=f"{resource_id} is already stopped.")
+    return db_res, quarantine
+
+
+def _run_knock_check(db_res: DBResource, quarantine: DBQuarantine, db: Session) -> KnockReport:
+    """Run the check, save the result as evidence and add it to the quarantine log."""
+    previous = quarantine.previous_state
+    if previous.get("aws"):
+        try:
+            report = check_live_server(db_res.id, previous["aws"], _utc(quarantine.watch_until), db_res.region)
+        except QuarantineError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+    else:
+        report = check_sample_server(
+            db_res.id, db_res.details.get("private_ip", ""), previous.get("state") in RUNNING_STATES,
+            db_res.dependencies, timedelta(days=quarantine.watch_period_days),
+        )
+
+    db.add(DBKnockCheck(
+        quarantine_id=quarantine.id, checked_at=report.checked_at, status=report.status.value,
+        report_json=report.model_dump_json(),
+    ))
+    label = "SIMULATION, sample traffic: " if report.simulated else ""
+    quarantine.logs = quarantine.logs + [
+        f"[{report.checked_at.isoformat()}] Knocking check: {label}{report.status.value}. {report.explanation}"
+    ]
+    if report.status == KnockStatus.KNOCKS_FOUND:
+        quarantine.problem_detected = True
+        quarantine.problem_details = report.explanation
+    db.commit()
+    return report
+
+
+@app.post("/resources/{resource_id}/knock-check", response_model=KnockReport, tags=["Decommissioning"])
+def check_who_is_knocking(resource_id: str, db: Session = Depends(get_db)):
+    """Show who still tries to use a server after its network was cut. Changes nothing in AWS."""
+    db_res, quarantine = _quarantined_running_server(resource_id, db)
+    return _run_knock_check(db_res, quarantine, db)
+
+
+@app.post("/resources/{resource_id}/stop", response_model=Dict[str, Any], tags=["Decommissioning"])
+def stop_quarantined_server(resource_id: str, payload: StopRequest, db: Session = Depends(get_db)):
+    """Stop a server whose network was cut. Runs a fresh knocking check first.
+
+    Refused unless the check is quiet, or the approver accepts the result with acknowledge_knocks.
+    """
+    db_res, quarantine = _quarantined_running_server(resource_id, db)
+    aws_state = quarantine.previous_state.get("aws")
+    if quarantine.server_is_stopped:
+        raise HTTPException(status_code=400, detail=f"{resource_id} is already stopped.")
+
+    report = _run_knock_check(db_res, quarantine, db)
+    if report.status != KnockStatus.QUIET and not payload.acknowledge_knocks:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Stop refused: {report.explanation} Resend with acknowledge_knocks=true to stop it anyway.",
+        )
+
+    now = datetime.now(timezone.utc)
+    logs = quarantine.logs + [
+        f"[{now.isoformat()}] Stop approved by {payload.approved_by}"
+        + ("" if report.status == KnockStatus.QUIET else f" although the knocking check says '{report.status.value}'")
+    ]
+    if aws_state:
+        try:
+            actions = QuarantineExecutor(region_name=db_res.region).stop(resource_id)
+        except QuarantineError as e:
+            quarantine.logs = logs + [f"[{now.isoformat()}] STOP FAILED: {e}"]
+            db.commit()
+            raise HTTPException(status_code=502, detail=str(e))
+    else:
+        actions = ["SIMULATION: no AWS changes made"]
+    quarantine.logs = logs + [f"[{now.isoformat()}] {a}" for a in actions]
+    quarantine.status = "quarantined"
+    db.commit()
+
+    return {
+        "status": "quarantined",
+        "mode": "live" if aws_state else "simulation",
+        "resource_id": resource_id,
+        "knock_status": report.status.value,
+        "actions_taken": actions,
+        "message": f"{resource_id} is stopped. You can still roll it back." if aws_state
+        else f"SIMULATION: {resource_id} recorded as stopped. No AWS changes were made.",
     }
 
 
@@ -447,16 +578,7 @@ def rollback_quarantine(
     if not db_res:
         raise HTTPException(status_code=404, detail=f"Resource '{resource_id}' not found")
 
-    active_quarantine = (
-        db.query(DBQuarantine)
-        .filter(DBQuarantine.resource_id == resource_id)
-        .order_by(DBQuarantine.initiated_at.desc())
-        .first()
-    )
-
-    if not active_quarantine or active_quarantine.status not in ("watching", "quarantined"):
-        raise HTTPException(status_code=400, detail=f"No active quarantine found for {resource_id}")
-
+    active_quarantine = _active_quarantine(resource_id, db)
     now = datetime.now(timezone.utc)
     logs = active_quarantine.logs
     logs.append(f"[{now.isoformat()}] ROLLBACK TRIGGERED: {payload.reason}")
@@ -504,6 +626,11 @@ def get_audit_trail(resource_id: str, db: Session = Depends(get_db)):
     """Retrieve full audit log history for a resource."""
     events = db.query(DBEvent).filter(DBEvent.resource_id == resource_id).order_by(DBEvent.timestamp.asc()).all()
     quarantines = db.query(DBQuarantine).filter(DBQuarantine.resource_id == resource_id).order_by(DBQuarantine.initiated_at.desc()).all()
+    knock_checks: Dict[str, List[Any]] = {q.id: [] for q in quarantines}
+    for check in (
+        db.query(DBKnockCheck).filter(DBKnockCheck.quarantine_id.in_(knock_checks)).order_by(DBKnockCheck.id.desc())
+    ):
+        knock_checks[check.quarantine_id].append(json.loads(check.report_json))
 
     return {
         "resource_id": resource_id,
@@ -528,7 +655,8 @@ def get_audit_trail(resource_id: str, db: Session = Depends(get_db)):
                 "watch_until": q.watch_until.isoformat() if q.watch_until else None,
                 "problem_detected": q.problem_detected,
                 "problem_details": q.problem_details,
-                "logs": q.logs
+                "logs": q.logs,
+                "knock_checks": knock_checks[q.id],
             }
             for q in quarantines
         ]

@@ -196,9 +196,31 @@ class DBQuarantine(Base):
         self.previous_state_json = json.dumps(val)
 
     @property
+    def server_is_stopped(self) -> bool:
+        """True if the quarantined server was stopped, or was not running when its network was cut."""
+        if self.status == "quarantined":
+            return True
+        aws = self.previous_state.get("aws")
+        if aws and "network" not in aws:
+            return True  # Recorded before stopping became a separate step.
+        state = aws["previous"]["instance_state"] if aws else self.previous_state.get("state")
+        return state not in ("running", "pending")
+
+    @property
     def logs(self) -> List[str]:
         return json.loads(self.logs_json or "[]")
 
     @logs.setter
     def logs(self, val: List[str]):
         self.logs_json = json.dumps(val)
+
+
+class DBKnockCheck(Base):
+    """Stores every "Who is knocking?" check, as evidence for the decision to stop a server."""
+    __tablename__ = "knock_checks"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    quarantine_id = Column(String(128), ForeignKey("quarantines.id", ondelete="CASCADE"), index=True, nullable=False)
+    checked_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    status = Column(String(32), nullable=False)
+    report_json = Column(Text, nullable=False)

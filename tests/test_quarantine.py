@@ -186,7 +186,7 @@ def _resource(resource_id, rtype=ResourceType.EC2_INSTANCE):
     return Resource(id=resource_id, name="t", resource_type=rtype, region="us-east-1", state=ResourceState.RUNNING)
 
 
-def test_instance_quarantine_snapshots_isolates_and_stops(aws):
+def test_instance_quarantine_snapshots_and_isolates_but_keeps_running(aws):
     inst, original_sg = _launch_instance(aws)
     executor = QuarantineExecutor("us-east-1", ec2_client=aws)
 
@@ -197,7 +197,7 @@ def test_instance_quarantine_snapshots_isolates_and_stops(aws):
     assert {s["SnapshotId"] for s in snaps} >= set(state["snapshot_ids"])
 
     desc = aws.describe_instances(InstanceIds=[inst])["Reservations"][0]["Instances"][0]
-    assert desc["State"]["Name"] in ("stopping", "stopped")
+    assert desc["State"]["Name"] == "running", "a stopped server cannot show who is knocking"
     assert [g["GroupId"] for g in desc["SecurityGroups"]] == [state["quarantine_sg_id"]]
     assert state["previous"]["security_group_ids"] == [original_sg]
 
@@ -211,6 +211,7 @@ def test_instance_rollback_restores_groups_and_starts(aws):
     executor = QuarantineExecutor("us-east-1", ec2_client=aws)
     state = executor.quarantine(_resource(inst), "quar-test")
 
+    executor.stop(inst)
     executor.rollback(inst, state)
 
     desc = aws.describe_instances(InstanceIds=[inst])["Reservations"][0]["Instances"][0]
@@ -231,14 +232,14 @@ def test_quarantine_reuses_one_deny_all_group(aws):
     assert s1["quarantine_sg_id"] == s2["quarantine_sg_id"]
 
 
-def test_failed_stop_puts_security_groups_back(aws, monkeypatch):
+def test_failed_isolation_leaves_the_old_security_groups(aws, monkeypatch):
     inst, original_sg = _launch_instance(aws)
     executor = QuarantineExecutor("us-east-1", ec2_client=aws)
 
     def boom(**kwargs):
-        raise RuntimeError("stop denied")
+        raise RuntimeError("change denied")
 
-    monkeypatch.setattr(executor.ec2, "stop_instances", boom)
+    monkeypatch.setattr(executor.ec2, "modify_instance_attribute", boom)
 
     with pytest.raises(QuarantineError):
         executor.quarantine(_resource(inst), "quar-test")

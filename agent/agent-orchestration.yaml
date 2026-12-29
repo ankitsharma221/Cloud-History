@@ -44,6 +44,10 @@ tools:
       resource_id: string
       approved_by: string
       watch_period_days: integer
+  - name: check_who_is_knocking
+    description: Show who still tries to use a quarantined server, from its network logs
+    parameters:
+      resource_id: string
   - name: rollback_quarantine
     description: Restore quarantined resource to active state
     parameters:
