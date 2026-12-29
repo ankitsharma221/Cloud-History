@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from pydantic import BaseModel
 
+from engine.live_mode import is_live_mode
+
 logger = logging.getLogger(__name__)
 
 
@@ -24,7 +26,8 @@ class TerraformResourceInfo(BaseModel):
 class TerraformCollector:
     """Parses Terraform state files to discover infrastructure-as-code provenance."""
 
-    def __init__(self, state_file_path: Optional[str] = None):
+    def __init__(self, state_file_path: Optional[str] = None, use_seed: Optional[bool] = None):
+        self.use_seed = use_seed if use_seed is not None else not is_live_mode()
         self.custom_path = Path(state_file_path) if state_file_path else None
         self.live_state_path = Path(__file__).resolve().parent.parent.parent / "terraform" / "terraform.tfstate"
         self.seed_state_path = Path(__file__).resolve().parent.parent.parent / "db" / "seed_data" / "terraform_state.json"
@@ -69,14 +72,14 @@ class TerraformCollector:
     def get_all_managed_resources(self) -> Dict[str, TerraformResourceInfo]:
         """Returns mapping of cloud resource_id -> TerraformResourceInfo.
         
-        Merges seed data with live Terraform state if present.
+        Live mode reads only the real state file. Sandbox mode adds the sample state to it.
         """
         if self.custom_path:
             return self._parse_file(self.custom_path)
 
-        # Merge seed state and live state so both test suites and live resources work seamlessly
         results: Dict[str, TerraformResourceInfo] = {}
-        results.update(self._parse_file(self.seed_state_path))
+        if self.use_seed:
+            results.update(self._parse_file(self.seed_state_path))
         results.update(self._parse_file(self.live_state_path))
         return results
 

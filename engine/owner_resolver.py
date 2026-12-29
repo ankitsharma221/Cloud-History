@@ -1,10 +1,13 @@
 """Owner Resolver implementing a 5-tier fallback chain for robust resource ownership attribution."""
 
+import os
 from typing import List, Optional, Set
+
+from engine.live_mode import is_live_mode
 from engine.models import Owner, OwnerSource, ConfidenceLevel
 from engine.linker import LinkedResource, Linker
 
-# Simulated company directory of active team members
+# Sample company directory of active team members (sandbox mode only)
 ACTIVE_EMPLOYEES: Set[str] = {
     "alice@company.com",
     "alice",
@@ -29,8 +32,14 @@ DEFAULT_ACCOUNT_OWNER = "cloud-platform-ops@company.com"
 class OwnerResolver:
     """Resolves true current resource owner using strict fallback rules and confidence tiers."""
 
-    def __init__(self, active_directory: Optional[Set[str]] = None):
-        self.active_directory = active_directory or ACTIVE_EMPLOYEES
+    def __init__(self, active_directory: Optional[Set[str]] = None, use_seed: Optional[bool] = None):
+        use_seed = use_seed if use_seed is not None else not is_live_mode()
+        if active_directory is None:
+            active_directory = ACTIVE_EMPLOYEES if use_seed else set()
+        self.active_directory = active_directory
+        # Live mode names an account owner only if one was configured. It never invents one.
+        self.account_owner = DEFAULT_ACCOUNT_OWNER if use_seed else os.getenv("ACCOUNT_OWNER", "").strip()
+        self.account_team = "Cloud Platform Ops" if use_seed else None
 
     def resolve_owner(self, linked: LinkedResource) -> Owner:
         """Execute 5-step fallback chain to identify resource owner."""
@@ -84,13 +93,13 @@ class OwnerResolver:
                 # Creator is inactive or departed
                 pass
 
-        # Tier 4: Account Owner / Platform Ops fallback if resource has active environment tags
-        if "Environment" in res.tags or res.region:
+        # Tier 4: Account Owner / Platform Ops fallback
+        if self.account_owner:
             return Owner(
                 resource_id=res.id,
-                name=DEFAULT_ACCOUNT_OWNER,
-                team="Cloud Platform Ops",
-                email=DEFAULT_ACCOUNT_OWNER,
+                name=self.account_owner,
+                team=self.account_team,
+                email=self.account_owner if "@" in self.account_owner else None,
                 confidence=ConfidenceLevel.MEDIUM,
                 source=OwnerSource.ACCOUNT_OWNER,
                 explanation=f"Defaulted to AWS Account Owner / Platform Ops because creator is departed or unlisted"
@@ -104,6 +113,7 @@ class OwnerResolver:
             confidence=ConfidenceLevel.LOW,
             source=OwnerSource.REVIEW_QUEUE,
             explanation="Insufficient evidence to attribute ownership. Escalated to triage review queue."
+            + (f" CloudTrail shows it was created by '{creator_actor}'; confirm with them." if creator_actor else "")
         )
 
 

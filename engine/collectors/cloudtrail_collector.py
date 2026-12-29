@@ -8,6 +8,7 @@ from typing import List, Optional
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from engine.live_mode import LiveDataError, is_live_mode
 from engine.models import Event, EventSource
 
 logger = logging.getLogger(__name__)
@@ -16,14 +17,14 @@ logger = logging.getLogger(__name__)
 import os
 
 class CloudTrailCollector:
-    """Collects historical events for resources from CloudTrail logs or seed data."""
+    """Collects events from CloudTrail, or from sample data in sandbox mode.
+
+    Live mode never falls back to sample data: if CloudTrail cannot be read it raises LiveDataError.
+    """
 
     def __init__(self, region_name: Optional[str] = None, use_seed: Optional[bool] = None):
         self.region_name = region_name or os.getenv("AWS_REGION", "ap-south-1")
-        if use_seed is not None:
-            self.use_seed = use_seed
-        else:
-            self.use_seed = (os.getenv("APP_ENV", "development").lower() != "production")
+        self.use_seed = use_seed if use_seed is not None else not is_live_mode()
         self.seed_dir = Path(__file__).resolve().parent.parent.parent / "db" / "seed_data"
 
     def collect_all_events(self) -> List[Event]:
@@ -50,9 +51,9 @@ class CloudTrailCollector:
                     )
                 return events
             except (BotoCoreError, ClientError) as e:
-                logger.warning(f"CloudTrail lookup failed ({e}). Falling back to seed data.")
+                raise LiveDataError(f"Could not read CloudTrail ({self.region_name}): {e}") from e
 
-        # Seed data fallback
+        # Sample data (sandbox mode only)
         fpath = self.seed_dir / "cloudtrail_events.json"
         if fpath.exists():
             with open(fpath, "r", encoding="utf-8") as f:
@@ -83,11 +84,10 @@ class CloudTrailCollector:
                             metadata=ev
                         )
                     )
-                if events:
-                    return events
+                return events
             except (BotoCoreError, ClientError) as e:
-                logger.warning(f"CloudTrail targeted lookup failed for {resource_id} ({e}). Falling back.")
+                raise LiveDataError(f"Could not read CloudTrail events for {resource_id}: {e}") from e
 
-        # Seed data fallback
+        # Sample data (sandbox mode only)
         all_events = self.collect_all_events()
         return [e for e in all_events if e.resource_id == resource_id]

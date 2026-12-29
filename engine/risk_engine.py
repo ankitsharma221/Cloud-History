@@ -8,6 +8,10 @@ from engine.linker import LinkedResource, Linker
 # Minimum CPU history (hours) before low CPU may count as "idle": 7 days
 MIN_IDLE_OBSERVATION_HOURS = 168
 
+# How long a volume must have been unattached, or traffic absent, before it counts as proof of disuse
+MIN_UNATTACHED_DAYS = 30
+MIN_ZERO_TRAFFIC_DAYS = 21
+
 
 class RiskEngine:
     """Evaluates whether a resource is safe to retire based on hard evidence."""
@@ -19,6 +23,8 @@ class RiskEngine:
         evidence_against: List[str] = []
         missing_evidence: List[str] = list(linked.clues_missing)
         required_actions: List[str] = []
+        # Evidence that the resource has been unused over time. LOW_RISK is impossible without it.
+        unused_proof: List[str] = []
 
         # 1. Check Evidence Coverage (Safety Block)
         # Minimum threshold: at least 2 clues found. If only 1 clue found, block verdict
@@ -39,8 +45,9 @@ class RiskEngine:
         if linked.in_terraform:
             module_name = linked.terraform_info.module if linked.terraform_info else "root"
             evidence_against.append(f"Actively managed in Terraform module '{module_name}' in repository '{linked.terraform_info.repository if linked.terraform_info else 'repo'}'")
-        else:
+        elif linked.terraform_available:
             evidence_for.append("Not managed by Terraform (manual or orphaned resource)")
+        # With no state file we cannot know, so it stays in missing_evidence and counts for neither side.
 
         # 3. Environment & Tagging Check
         env = res.tags.get("Environment", "").lower()
@@ -59,8 +66,8 @@ class RiskEngine:
                 evidence_against.append(f"Active incoming network traffic ({req_rate} req/s)")
             elif req_rate == 0.0:
                 traffic_days = details.get("traffic_last_seen_days", 0)
-                if traffic_days >= 21:
-                    evidence_for.append(f"Zero network traffic for {traffic_days} consecutive days")
+                if traffic_days >= MIN_ZERO_TRAFFIC_DAYS:
+                    unused_proof.append(f"Zero network traffic for {traffic_days} consecutive days")
 
         # Check CPU utilization
         if "cpu_utilization_avg_pct" in details:
@@ -77,13 +84,21 @@ class RiskEngine:
                         f"{MIN_IDLE_OBSERVATION_HOURS}h needed)"
                     )
                 else:
-                    evidence_for.append(f"Negligible CPU utilization ({cpu:.1f}% avg)")
+                    unused_proof.append(f"Negligible CPU utilization ({cpu:.1f}% avg)")
 
         # Check unattached duration (EBS)
         if "unattached_duration_days" in details:
             unattached_days = details["unattached_duration_days"]
-            if unattached_days >= 30:
-                evidence_for.append(f"Volume has remained unattached and idle for {unattached_days} days")
+            if unattached_days >= MIN_UNATTACHED_DAYS:
+                unused_proof.append(f"Volume has remained unattached and idle for {unattached_days} days")
+            else:
+                missing_evidence.append(
+                    f"Unattached for only {unattached_days} days ({MIN_UNATTACHED_DAYS} needed to show it is unused)"
+                )
+        elif res.resource_type == ResourceType.EBS_VOLUME and res.state == ResourceState.AVAILABLE:
+            missing_evidence.append("How long the volume has been unattached is unknown")
+
+        evidence_for.extend(unused_proof)
 
         # 5. Attachment & Dependency Checks
         if res.resource_type == ResourceType.EBS_VOLUME:
@@ -99,7 +114,7 @@ class RiskEngine:
             evidence_for.append("Instance is currently in stopped state")
 
         # 6. Determine Risk Level
-        if len(evidence_against) == 0 and len(evidence_for) >= 2:
+        if not evidence_against and unused_proof and len(evidence_for) >= 2:
             risk_level = RiskLevel.LOW_RISK
             required_actions = [
                 "1. Notify resolved owner with evidence report",
@@ -116,6 +131,22 @@ class RiskEngine:
                 "4. Observe 14-day watch period for connection failures or alert triggers",
                 "5. Roll back immediately if any dependent system reports errors"
             ]
+        elif not evidence_against:
+            # Nothing shows it is in use, but nothing proves it is unused either: say "I don't know".
+            return RiskVerdict(
+                resource_id=res.id,
+                risk_level=RiskLevel.BLOCKED,
+                monthly_savings=res.cost_per_month,
+                evidence_for=evidence_for,
+                evidence_against=[],
+                missing_evidence=missing_evidence,
+                verdict_blocked=True,
+                block_reason="Not enough proof that this resource is unused. Deletion assessment blocked for safety.",
+                required_actions=[
+                    "1. Ask the owner whether it is still needed",
+                    "2. Check again when the missing evidence is available",
+                ],
+            )
         else:
             risk_level = RiskLevel.HIGH_RISK
             required_actions = [

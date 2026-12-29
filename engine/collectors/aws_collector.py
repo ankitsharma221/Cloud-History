@@ -8,6 +8,7 @@ from typing import List, Optional
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from engine.live_mode import LiveDataError, is_live_mode
 from engine.models import Resource, ResourceType, ResourceState
 
 logger = logging.getLogger(__name__)
@@ -45,16 +46,24 @@ def estimate_ec2_monthly_cost(instance_type: Optional[str]) -> float:
     return round(hourly * 730.0, 2)
 
 
+def parse_instance_state(name: Optional[str]) -> ResourceState:
+    """Convert an EC2 state name. A name we do not know becomes UNKNOWN instead of an error."""
+    try:
+        return ResourceState((name or "").lower())
+    except ValueError:
+        logger.warning(f"Unrecognised EC2 instance state '{name}'")
+        return ResourceState.UNKNOWN
+
+
 class AWSCollector:
-    """Discovers AWS resources via live boto3 API or seed data fallback."""
+    """Discovers AWS resources from the live boto3 API, or from sample data in sandbox mode.
+
+    Live mode never falls back to sample data: if AWS cannot be read it raises LiveDataError.
+    """
 
     def __init__(self, region_name: Optional[str] = None, use_seed: Optional[bool] = None):
         self.region_name = region_name or os.getenv("AWS_REGION", "ap-south-1")
-        # If use_seed is not explicitly passed, check APP_ENV or AWS credentials
-        if use_seed is not None:
-            self.use_seed = use_seed
-        else:
-            self.use_seed = (os.getenv("APP_ENV", "development").lower() != "production")
+        self.use_seed = use_seed if use_seed is not None else not is_live_mode()
         self.seed_dir = Path(__file__).resolve().parent.parent.parent / "db" / "seed_data"
 
     def collect_all_resources(self) -> List[Resource]:
@@ -116,7 +125,7 @@ class AWSCollector:
                                 region=self.region_name,
                                 created_at=inst.get("LaunchTime"),
                                 tags=tags,
-                                state=ResourceState(inst["State"]["Name"].lower()) if inst.get("State") else ResourceState.RUNNING,
+                                state=parse_instance_state(inst.get("State", {}).get("Name")),
                                 cost_per_month=estimate_ec2_monthly_cost(inst.get("InstanceType")),
                                 details={
                                     "instance_type": inst.get("InstanceType"),
@@ -128,9 +137,9 @@ class AWSCollector:
                         )
                 return results
             except (BotoCoreError, ClientError) as e:
-                logger.warning(f"AWS EC2 describe failed ({e}). Falling back to seed data.")
+                raise LiveDataError(f"Could not read EC2 instances from AWS ({self.region_name}): {e}") from e
 
-        # Seed data fallback
+        # Sample data (sandbox mode only)
         fpath = self.seed_dir / "ec2_instances.json"
         if fpath.exists():
             with open(fpath, "r", encoding="utf-8") as f:
@@ -169,9 +178,9 @@ class AWSCollector:
                     )
                 return results
             except (BotoCoreError, ClientError) as e:
-                logger.warning(f"AWS EBS describe failed ({e}). Falling back to seed data.")
+                raise LiveDataError(f"Could not read EBS volumes from AWS ({self.region_name}): {e}") from e
 
-        # Seed data fallback
+        # Sample data (sandbox mode only)
         fpath = self.seed_dir / "ebs_volumes.json"
         if fpath.exists():
             with open(fpath, "r", encoding="utf-8") as f:
@@ -207,9 +216,9 @@ class AWSCollector:
                     )
                 return results
             except (BotoCoreError, ClientError) as e:
-                logger.warning(f"AWS SG describe failed ({e}). Falling back to seed data.")
+                raise LiveDataError(f"Could not read security groups from AWS ({self.region_name}): {e}") from e
 
-        # Seed data fallback
+        # Sample data (sandbox mode only)
         fpath = self.seed_dir / "security_groups.json"
         if fpath.exists():
             with open(fpath, "r", encoding="utf-8") as f:

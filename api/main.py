@@ -1,10 +1,10 @@
 """FastAPI Application exposing Cloud Resource Archaeologist REST endpoints."""
 
-import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from engine.models import (
     QuarantineStatus,
     ResourceState,
 )
+from engine.live_mode import LiveDataError, is_live_mode
 from engine.quarantine_executor import QuarantineExecutor, QuarantineError
 from engine.linker import Linker
 from engine.timeline_builder import TimelineBuilder
@@ -28,15 +29,23 @@ from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
 from engine.readiness_checker import ReadinessChecker
 
-# Initialize database schema and seed data on startup
+# Initialize database schema on startup. Sample data is only for sandbox mode.
 init_db()
-load_seed_data()
+if not is_live_mode():
+    load_seed_data()
 
 app = FastAPI(
     title="Cloud Resource Archaeologist API",
     description="Evidence-based cloud resource provenance, ownership resolution, risk evaluation, and reversible decommissioning.",
     version="1.0.0"
 )
+
+
+@app.exception_handler(LiveDataError)
+def live_data_unavailable(request: Request, exc: LiveDataError):
+    """Report that AWS could not be read. Sample data is never returned in its place."""
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
 
 # Instantiate core engines
 linker = Linker()
@@ -68,7 +77,7 @@ PROTECTED_TAG = "archaeologist-protected"
 
 def _is_live_mode() -> bool:
     """True when the engine reads a real AWS account (APP_ENV=production)."""
-    return os.getenv("APP_ENV", "development").lower() == "production"
+    return is_live_mode()
 
 
 def check_quarantine_gate(
@@ -170,7 +179,10 @@ def get_readiness_report():
 
 @app.get("/resources", response_model=List[Resource], tags=["Inventory"])
 def list_resources(db: Session = Depends(get_db)):
-    """List all tracked cloud resources."""
+    """List all tracked cloud resources: straight from AWS in live mode, sample data otherwise."""
+    if not linker.aws.use_seed:
+        return linker.aws.collect_all_resources()
+
     db_resources = db.query(DBResource).all()
     results: List[Resource] = []
     for r in db_resources:
@@ -195,6 +207,12 @@ def list_resources(db: Session = Depends(get_db)):
 @app.get("/resources/{resource_id}", response_model=Resource, tags=["Inventory"])
 def get_resource(resource_id: str, db: Session = Depends(get_db)):
     """Retrieve details for a single resource by ID."""
+    if not linker.aws.use_seed:
+        live = next((r for r in linker.aws.collect_all_resources() if r.id == resource_id), None)
+        if not live:
+            raise HTTPException(status_code=404, detail=f"Resource '{resource_id}' not found")
+        return live
+
     r = db.query(DBResource).filter(DBResource.id == resource_id).first()
     if not r:
         raise HTTPException(status_code=404, detail=f"Resource '{resource_id}' not found")

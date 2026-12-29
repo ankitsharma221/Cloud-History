@@ -3,6 +3,7 @@
 import json
 from typing import Any, Dict, List, Optional
 from engine.linker import Linker
+from engine.live_mode import is_live_mode
 from engine.timeline_builder import TimelineBuilder
 from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
@@ -10,9 +11,10 @@ from engine.readiness_checker import ReadinessChecker
 from db.database import SessionLocal, init_db, load_seed_data
 from db.models_db import DBResource, DBQuarantine
 
-# Ensure DB is ready
+# Ensure DB is ready. Sample data is only for sandbox mode.
 init_db()
-load_seed_data()
+if not is_live_mode():
+    load_seed_data()
 
 _linker = Linker()
 _timeline_builder = TimelineBuilder()
@@ -29,6 +31,23 @@ def get_readiness_report() -> Dict[str, Any]:
 
 def list_cloud_resources() -> List[Dict[str, Any]]:
     """List all discovered cloud resources across EC2 instances, EBS volumes, and Security Groups."""
+    if not _linker.aws.use_seed:
+        return [
+            {
+                "id": r.id,
+                "name": r.name,
+                "type": r.resource_type.value,
+                "region": r.region,
+                "state": r.state.value,
+                "cost_per_month": r.cost_per_month,
+                "tags": r.tags,
+                "details": r.details,
+                "attached_to": r.attached_to,
+                "dependencies": r.dependencies,
+            }
+            for r in _linker.aws.collect_all_resources()
+        ]
+
     db = SessionLocal()
     try:
         resources = db.query(DBResource).all()

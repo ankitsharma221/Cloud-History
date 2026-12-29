@@ -38,6 +38,7 @@ cloud-resource-archaeologist/
 ## Quick Start
 
 ### 1. Install dependencies
+Use Python 3.11 or 3.12.
 ```bash
 pip install -r requirements.txt
 ```
@@ -46,7 +47,7 @@ pip install -r requirements.txt
 ```bash
 cp .env.example .env
 # Edit .env if you have real AWS credentials.
-# Leave blank to use fake/seed data (default for development).
+# Without credentials, choose "Seed Sandbox Data" in the dashboard to use sample data.
 ```
 
 ### 3. Set up the database and load seed data
@@ -77,8 +78,17 @@ pytest -v
 
 ## Development Mode (No Real AWS)
 
-By default the project runs on **seed data** — realistic fake AWS resources in `db/seed_data/`.
-No AWS account, no credentials, no cost needed.
+The project can run on **seed data** — realistic fake AWS resources in `db/seed_data/`.
+No AWS account, no credentials, no cost needed. The API uses it by default; in the dashboard,
+choose **Seed Sandbox Data** in the sidebar.
+
+Sample data is never shown in live mode. If AWS cannot be read, the dashboard says so and the API
+returns `503`. In live mode, Terraform is read only from `terraform/terraform.tfstate`, and GitHub
+shows as not connected because the real GitHub API is not built yet. Set `ACCOUNT_OWNER` in `.env`
+to name a default owner; without it, resources with no known owner go to the review queue.
+
+A resource is only rated `LOW_RISK` with proof that it has been unused over time: a volume unattached
+for 30+ days, no traffic for 21+ days, or 7+ days of near-zero CPU. Otherwise the verdict is `BLOCKED`.
 
 The 5 fake resources included:
 | Name | Type | Story |

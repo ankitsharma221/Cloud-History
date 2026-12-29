@@ -21,8 +21,11 @@ class ResourceType(str, Enum):
 
 class ResourceState(str, Enum):
     """Lifecycle and operation states of cloud resources."""
+    PENDING = "pending"
     RUNNING = "running"
+    STOPPING = "stopping"
     STOPPED = "stopped"
+    SHUTTING_DOWN = "shutting-down"
     AVAILABLE = "available"
     IN_USE = "in_use"
     ATTACHED = "attached"
@@ -30,6 +33,7 @@ class ResourceState(str, Enum):
     QUARANTINED = "quarantined"
     TERMINATED = "terminated"
     DELETED = "deleted"
+    UNKNOWN = "unknown"
 
 
 class ConfidenceLevel(str, Enum):

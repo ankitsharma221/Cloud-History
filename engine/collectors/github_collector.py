@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 
+from engine.live_mode import is_live_mode
+
 logger = logging.getLogger(__name__)
 
 
@@ -24,10 +26,14 @@ class GitHubPRInfo(BaseModel):
 
 
 class GitHubCollector:
-    """Collects Git and PR provenance from GitHub API or seed data."""
+    """Collects Git and PR provenance from sample data.
 
-    def __init__(self, token: Optional[str] = None, seed_file: Optional[str] = None):
+    The real GitHub API is not connected yet, so live mode returns no pull requests.
+    """
+
+    def __init__(self, token: Optional[str] = None, seed_file: Optional[str] = None, use_seed: Optional[bool] = None):
         self.token = token
+        self.use_seed = use_seed if use_seed is not None else (bool(seed_file) or not is_live_mode())
         if seed_file:
             self.seed_file = Path(seed_file)
         else:
@@ -35,7 +41,7 @@ class GitHubCollector:
 
     def get_all_prs(self) -> List[GitHubPRInfo]:
         """Load all tracked pull requests."""
-        if not self.seed_file.exists():
+        if not self.use_seed or not self.seed_file.exists():
             return []
 
         try:

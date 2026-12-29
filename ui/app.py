@@ -19,7 +19,10 @@ from datetime import datetime
 
 from engine.collectors.aws_collector import AWSCollector
 from engine.collectors.cloudtrail_collector import CloudTrailCollector
+from engine.collectors.github_collector import GitHubCollector
+from engine.collectors.terraform_collector import TerraformCollector
 from engine.linker import Linker
+from engine.live_mode import LiveDataError
 from engine.timeline_builder import TimelineBuilder
 from engine.owner_resolver import OwnerResolver
 from engine.risk_engine import RiskEngine
@@ -70,21 +73,29 @@ st.sidebar.title("🔍 Resource Archaeologist")
 st.sidebar.caption("Evidence-in. Safe decisions out.")
 
 # Environment Mode Switcher (Live AWS vs Seed Data)
+aws_region = os.getenv("AWS_REGION", "ap-south-1")
 env_choice = st.sidebar.radio(
     "🌐 Data Source Environment",
-    ["AWS Live (ap-south-1 Mumbai)", "Seed Sandbox Data"],
+    [f"AWS Live ({aws_region})", "Seed Sandbox Data"],
     index=0
 )
 is_live_aws = ("AWS Live" in env_choice)
 
-aws_collector = AWSCollector(region_name=os.getenv("AWS_REGION", "ap-south-1"), use_seed=not is_live_aws)
-cloudtrail_collector = CloudTrailCollector(region_name=os.getenv("AWS_REGION", "ap-south-1"), use_seed=not is_live_aws)
+aws_collector = AWSCollector(region_name=aws_region, use_seed=not is_live_aws)
+cloudtrail_collector = CloudTrailCollector(region_name=aws_region, use_seed=not is_live_aws)
 
-linker = Linker(aws_collector=aws_collector, cloudtrail_collector=cloudtrail_collector)
+# Every source follows the same choice, so sample data is never mixed into the live view.
+collectors = dict(
+    aws_collector=aws_collector,
+    cloudtrail_collector=cloudtrail_collector,
+    terraform_collector=TerraformCollector(use_seed=not is_live_aws),
+    github_collector=GitHubCollector(use_seed=not is_live_aws),
+)
+linker = Linker(**collectors)
 timeline_builder = TimelineBuilder()
-owner_resolver = OwnerResolver()
+owner_resolver = OwnerResolver(use_seed=not is_live_aws)
 risk_engine = RiskEngine()
-readiness_checker = ReadinessChecker(aws_collector=aws_collector, cloudtrail_collector=cloudtrail_collector)
+readiness_checker = ReadinessChecker(**collectors)
 
 # Check readiness
 readiness = readiness_checker.check_readiness()
@@ -105,13 +116,24 @@ st.markdown('<div class="main-header">🔍 Cloud Resource Archaeologist</div>', 
 st.markdown('<div class="sub-header">Know why every cloud resource exists. Attribute owners with confidence. Retire safely with zero fear.</div>', unsafe_allow_html=True)
 
 # Load data
-linked_all = linker.link_all()
+try:
+    linked_all = linker.link_all()
+except LiveDataError as e:
+    st.error(f"🔌 **Not connected to AWS.** {e}")
+    st.info(
+        "No resources are shown, because sample data must never look like your real account. "
+        "Check your AWS credentials and region in `.env`, or choose **Seed Sandbox Data** in the sidebar "
+        "to explore the sample data."
+    )
+    st.stop()
+if not is_live_aws:
+    st.info("🧪 **Sample data.** These resources are not real.")
 resources_data = []
 
 total_cost = 0.0
 potential_savings = 0.0
 
-st.sidebar.markdown(f"**Active Environment:** `{'Live AWS Mumbai (ap-south-1)' if is_live_aws else 'Seed Sandbox Mode'}`")
+st.sidebar.markdown(f"**Active Environment:** `{f'Live AWS ({aws_region})' if is_live_aws else 'Seed Sandbox Mode'}`")
 
 for rid, lr in linked_all.items():
     res = lr.resource
